@@ -135,14 +135,20 @@ can be verified is published or used:
   timestamps is left out.
 - **Unverified listing timezones**: a listing without a timezone that
   Home Assistant can load is shown by date only. No exact time is
-  derived, a stay on its checkout day has an uncertain (`unknown`)
-  status, and a stay is shown only when it is within the configured
-  date window for every possible local date. A repair notice per
-  listing clears once the timezone is set in Guesty.
-- Stays that have ended are marked `checked_out` before the ten-item
-  `upcoming` limit is applied, so they no longer crowd out future
-  stays. A date-only stay on its checkout day is `unknown` rather than
-  claimed occupied.
+  derived, and a stay is shown only when it is within the configured
+  date window for every possible local date. A stay whose checkout
+  date may already have passed in the listing's timezone has an
+  uncertain (`unknown`) status, is left out of `upcoming`, and is
+  selected only when no confirmed or checked-in stay remains; once
+  its checkout date has passed in every timezone it is `checked_out`.
+  Setting the timezone makes the checkout day decidable. A repair
+  notice per listing clears once the timezone is set in Guesty.
+- A stay stops being upcoming once its checkout has passed. Ended
+  stays are marked `checked_out` before the ten-item `upcoming` limit
+  is applied, so they no longer crowd out future stays or get selected
+  over them. A date-only stay on its checkout day in a verified
+  timezone is `unknown` rather than claimed occupied, and stays
+  upcoming until that local day ends.
 
 **Stale display after a failed refresh**: if a refresh fails, the
 reservation sensors stay available and show the last verified data,

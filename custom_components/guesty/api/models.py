@@ -719,6 +719,9 @@ class GuestyReservation:
             cannot be determined.
         partial: Whether any raw V3 stay segment was rejected; only the
             verified segments are kept.
+        checkout_indeterminate: Whether the published checkout may
+            already have passed in the listing's timezone, which is
+            unverified; set only by the coordinator projection.
     """
 
     id: str
@@ -745,6 +748,7 @@ class GuestyReservation:
     raw_stay_count: int | None = None
     reservation_status: str | None = None
     partial: bool = False
+    checkout_indeterminate: bool = False
 
     @property
     def timing_status(self) -> str:

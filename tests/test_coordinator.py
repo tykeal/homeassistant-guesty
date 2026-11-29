@@ -10,7 +10,7 @@ import traceback
 from collections.abc import AsyncIterator
 from contextlib import AbstractContextManager, asynccontextmanager
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from types import MappingProxyType
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -25,6 +25,7 @@ from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
+from custom_components.guesty import coordinator as coordinator_module
 from custom_components.guesty.api.auth import GuestyTokenManager
 from custom_components.guesty.api.client import GuestyApiClient
 from custom_components.guesty.api.const import (
@@ -6671,7 +6672,12 @@ class TestVerifiedPublication:
         hass: HomeAssistant,
         freezer: FrozenDateTimeFactory,
     ) -> None:
-        """Without a verified zone only a conclusive past expires (R4 d5)."""
+        """Without a verified zone a checkout past in every zone expires.
+
+        At 12:00 UTC on 06-15 every real zone is already past 06-14,
+        so that checkout has ended, while 06-20 is ahead everywhere
+        and stays an unmarked uncertain candidate (016 FR-004).
+        """
         freezer.move_to(_NOW)
         listing = _timed_listing("listing-001", timezone="")
         records = [
@@ -6692,14 +6698,16 @@ class TestVerifiedPublication:
 
         data = await coordinator._async_update_data()
 
-        expired = _published(data, "listing-001", "res-expired")
-        assert expired.status == "checked_out"
-        assert expired.reservation_status is None
-        for res_id in ("res-boundary", "res-ahead"):
-            uncertain = _published(data, "listing-001", res_id)
-            assert uncertain.status == "unknown"
-            assert uncertain.reservation_status == "confirmed"
-            assert uncertain.timing_status == "unknown"
+        for res_id in ("res-expired", "res-boundary"):
+            expired = _published(data, "listing-001", res_id)
+            assert expired.status == "checked_out"
+            assert expired.reservation_status is None
+            assert expired.checkout_indeterminate is False
+        uncertain = _published(data, "listing-001", "res-ahead")
+        assert uncertain.status == "unknown"
+        assert uncertain.reservation_status == "confirmed"
+        assert uncertain.timing_status == "unknown"
+        assert uncertain.checkout_indeterminate is False
 
     async def test_unverified_timezone_window_is_conclusive(
         self,
@@ -7351,6 +7359,48 @@ class TestStaleSnapshot:
                 "res-current",
                 "add_reservation_note",
             )
+
+    async def test_stale_reprojection_reclassifies(
+        self,
+        hass: HomeAssistant,
+        freezer: FrozenDateTimeFactory,
+    ) -> None:
+        """A stale re-projection reclassifies the checkout (016 R5)."""
+        freezer.move_to(_NOW.replace(hour=2))
+        listing = _timed_listing(
+            "listing-001",
+            timezone="",
+            check_in_time=None,
+            check_out_time=None,
+        )
+        coordinator = _published_coordinator(
+            hass,
+            [
+                _dated_v3(
+                    "res-stay",
+                    [_dated_seg("listing-001", "2026-06-12", "2026-06-15")],
+                ),
+            ],
+            [listing],
+        )
+        await coordinator.identity.async_load()
+        await coordinator.async_refresh()
+        assert coordinator.last_update_success
+        accepted = _published(coordinator.data, "listing-001", "res-stay")
+        assert accepted.status == "unknown"
+        assert accepted.checkout_indeterminate is False
+
+        freezer.move_to(_NOW)
+        client = cast(AsyncMock, coordinator.api_client)
+        client.get_reservations.side_effect = GuestyConnectionError("down")
+        await coordinator.async_refresh()
+
+        assert not coordinator.last_update_success
+        assert coordinator.snapshot_stale is True
+        stale = _published(coordinator.data, "listing-001", "res-stay")
+        assert stale.status == "unknown"
+        assert stale.reservation_status == "confirmed"
+        assert stale.checkout_indeterminate is True
 
 
 # ── Feature 013 Phase 6: reporting (T034, T035) ─────────────────────
@@ -8343,3 +8393,549 @@ class TestIdentityPathSupplier:
             assert segment.check_out is None
             assert segment.check_out_local == "2026-06-17"
             assert "America/New_York" not in coordinator._zone_cache
+
+
+# ── Feature 016: past reservation cutoff (T002-T004) ─────────────────
+
+
+def _dated_listing(listing_id: str, timezone: str) -> GuestyListing:
+    """Build a listing without default stay times.
+
+    Args:
+        listing_id: The listing identifier.
+        timezone: The listing timezone; empty when absent.
+
+    Returns:
+        The parsed listing, so its stays stay date-only.
+    """
+    return _timed_listing(
+        listing_id,
+        timezone=timezone,
+        check_in_time=None,
+        check_out_time=None,
+    )
+
+
+async def _cutoff_publish(
+    hass: HomeAssistant,
+    reservations: list[GuestyReservation],
+    listings: list[GuestyListing],
+    *,
+    past_days: int = 30,
+) -> dict[str, list[GuestyReservation]]:
+    """Publish canned records once and return the coordinator data.
+
+    Args:
+        hass: Home Assistant instance.
+        reservations: Records the refresh returns.
+        listings: Tracked listings carrying the timing data.
+        past_days: Configured past window.
+
+    Returns:
+        The published data by listing.
+    """
+    coordinator = _published_coordinator(
+        hass,
+        reservations,
+        listings,
+        past_days=past_days,
+    )
+    return await coordinator._async_update_data()
+
+
+class TestCheckoutCutoff:
+    """Checkout classification at publication (016 FR-001 to FR-006)."""
+
+    @staticmethod
+    def _three_stays() -> list[GuestyReservation]:
+        """Build stays checking out 06-14, 06-15 and 06-20.
+
+        Returns:
+            The three date-only records on ``listing-001``.
+        """
+        return [
+            _dated_v3(
+                "res-0614",
+                [_dated_seg("listing-001", "2026-06-12", "2026-06-14")],
+            ),
+            _dated_v3(
+                "res-0615",
+                [_dated_seg("listing-001", "2026-06-13", "2026-06-15")],
+            ),
+            _dated_v3(
+                "res-0620",
+                [_dated_seg("listing-001", "2026-06-18", "2026-06-20")],
+            ),
+        ]
+
+    async def _assert_three_stays(
+        self,
+        hass: HomeAssistant,
+        timezone: str,
+    ) -> None:
+        """Assert the noon-UTC outcome of the three stays.
+
+        Args:
+            hass: Home Assistant instance.
+            timezone: The listing's unverified timezone value.
+        """
+        data = await _cutoff_publish(
+            hass,
+            self._three_stays(),
+            [_dated_listing("listing-001", timezone)],
+        )
+
+        past = _published(data, "listing-001", "res-0614")
+        assert (past.status, past.reservation_status) == ("checked_out", None)
+        assert past.checkout_indeterminate is False
+        band = _published(data, "listing-001", "res-0615")
+        assert (band.status, band.reservation_status) == ("unknown", "confirmed")
+        assert band.checkout_indeterminate is True
+        ahead = _published(data, "listing-001", "res-0620")
+        assert (ahead.status, ahead.reservation_status) == ("unknown", "confirmed")
+        assert ahead.checkout_indeterminate is False
+
+    async def test_absent_zone_at_noon_utc(
+        self,
+        hass: HomeAssistant,
+        freezer: FrozenDateTimeFactory,
+    ) -> None:
+        """Past, indeterminate and pending without a zone (US2-S1)."""
+        freezer.move_to(_NOW)
+        await self._assert_three_stays(hass, "")
+
+    async def test_invalid_zone_matches_absent(
+        self,
+        hass: HomeAssistant,
+        freezer: FrozenDateTimeFactory,
+    ) -> None:
+        """An unloadable zone behaves like an absent one (US2-S5)."""
+        freezer.move_to(_NOW)
+        await self._assert_three_stays(hass, "Not/AZone")
+
+    async def test_absent_zone_early_utc(
+        self,
+        hass: HomeAssistant,
+        freezer: FrozenDateTimeFactory,
+    ) -> None:
+        """Early in the UTC day the UTC date is still pending (US2-S2)."""
+        freezer.move_to(_NOW.replace(hour=2))
+        data = await _cutoff_publish(
+            hass,
+            self._three_stays()[:2],
+            [_dated_listing("listing-001", "")],
+        )
+
+        today = _published(data, "listing-001", "res-0615")
+        assert (today.status, today.reservation_status) == ("unknown", "confirmed")
+        assert today.checkout_indeterminate is False
+        yesterday = _published(data, "listing-001", "res-0614")
+        assert yesterday.status == "unknown"
+        assert yesterday.reservation_status == "confirmed"
+        assert yesterday.checkout_indeterminate is True
+
+    @pytest.mark.parametrize(
+        ("instant", "status", "marker"),
+        [
+            (datetime(2026, 6, 15, 9, 59, tzinfo=UTC), "unknown", False),
+            (datetime(2026, 6, 15, 10, 0, tzinfo=UTC), "unknown", True),
+            (datetime(2026, 6, 16, 11, 59, tzinfo=UTC), "unknown", True),
+            (datetime(2026, 6, 16, 12, 0, tzinfo=UTC), "checked_out", False),
+        ],
+    )
+    async def test_band_edges(
+        self,
+        hass: HomeAssistant,
+        freezer: FrozenDateTimeFactory,
+        instant: datetime,
+        status: str,
+        marker: bool,
+    ) -> None:
+        """The band runs from 10:00 UTC on C to 12:00 UTC on C+1 (FR-004)."""
+        freezer.move_to(instant)
+        data = await _cutoff_publish(
+            hass,
+            [self._three_stays()[1]],
+            [_dated_listing("listing-001", "")],
+        )
+
+        projection = _published(data, "listing-001", "res-0615")
+        assert projection.status == status
+        assert projection.checkout_indeterminate is marker
+
+    async def test_checked_in_source_is_marked(
+        self,
+        hass: HomeAssistant,
+        freezer: FrozenDateTimeFactory,
+    ) -> None:
+        """A checked-in source in the band is marked too (US1-S2)."""
+        freezer.move_to(_NOW)
+        data = await _cutoff_publish(
+            hass,
+            [
+                _dated_v3(
+                    "res-in",
+                    [_dated_seg("listing-001", "2026-06-13", "2026-06-15")],
+                    status="checked_in",
+                ),
+            ],
+            [_dated_listing("listing-001", "")],
+        )
+
+        projection = _published(data, "listing-001", "res-in")
+        assert projection.status == "unknown"
+        assert projection.reservation_status == "checked_in"
+        assert projection.checkout_indeterminate is True
+
+    @pytest.mark.parametrize(
+        ("timezone", "ahead_today"),
+        [
+            ("Pacific/Kiritimati", "2026-06-16"),
+            ("Pacific/Pago_Pago", "2026-06-15"),
+        ],
+    )
+    async def test_verified_zone_checkout_day(
+        self,
+        hass: HomeAssistant,
+        freezer: FrozenDateTimeFactory,
+        timezone: str,
+        ahead_today: str,
+    ) -> None:
+        """A verified local checkout day stays a candidate (US3-S2)."""
+        freezer.move_to(_NOW)
+        local_today = date.fromisoformat(ahead_today)
+        local_yesterday = (local_today - timedelta(days=1)).isoformat()
+        data = await _cutoff_publish(
+            hass,
+            [
+                _dated_v3(
+                    "res-today",
+                    [_dated_seg("listing-001", "2026-06-10", ahead_today)],
+                ),
+                _dated_v3(
+                    "res-yesterday",
+                    [_dated_seg("listing-001", "2026-06-10", local_yesterday)],
+                ),
+            ],
+            [_dated_listing("listing-001", timezone)],
+        )
+
+        today = _published(data, "listing-001", "res-today")
+        assert (today.status, today.reservation_status) == ("unknown", "confirmed")
+        assert today.checkout_indeterminate is False
+        yesterday = _published(data, "listing-001", "res-yesterday")
+        assert yesterday.status == "checked_out"
+        assert yesterday.reservation_status is None
+        assert yesterday.checkout_indeterminate is False
+
+    async def test_verified_zone_ongoing(
+        self,
+        hass: HomeAssistant,
+        freezer: FrozenDateTimeFactory,
+    ) -> None:
+        """An ongoing date-only stay stays a candidate (US3-S3)."""
+        freezer.move_to(_NOW)
+        data = await _cutoff_publish(
+            hass,
+            [
+                _dated_v3(
+                    "res-ongoing",
+                    [_dated_seg("listing-001", "2026-06-14", "2026-06-16")],
+                ),
+            ],
+            [_dated_listing("listing-001", "UTC")],
+        )
+
+        projection = _published(data, "listing-001", "res-ongoing")
+        assert projection.status == "unknown"
+        assert projection.reservation_status == "confirmed"
+        assert projection.checkout_indeterminate is False
+
+    @pytest.mark.parametrize(
+        ("minute_offset", "status"),
+        [(-1, "confirmed"), (0, "checked_out")],
+    )
+    async def test_exact_checkout_boundary(
+        self,
+        hass: HomeAssistant,
+        freezer: FrozenDateTimeFactory,
+        minute_offset: int,
+        status: str,
+    ) -> None:
+        """An exact checkout ends the stay at its instant (US3-S1)."""
+        freezer.move_to(
+            datetime(2026, 6, 15, 11, 0, tzinfo=UTC) + timedelta(minutes=minute_offset),
+        )
+        data = await _cutoff_publish(
+            hass,
+            [
+                _dated_v3(
+                    "res-exact",
+                    [_dated_seg("listing-001", "2026-06-12", "2026-06-15")],
+                ),
+            ],
+            [_timed_listing("listing-001")],
+        )
+
+        projection = _published(data, "listing-001", "res-exact")
+        assert projection.status == status
+        assert projection.reservation_status is None
+        assert projection.checkout_indeterminate is False
+
+    async def test_canceled_unchanged(
+        self,
+        hass: HomeAssistant,
+        freezer: FrozenDateTimeFactory,
+    ) -> None:
+        """A canceled stay in the band keeps its status (FR-011)."""
+        freezer.move_to(_NOW)
+        data = await _cutoff_publish(
+            hass,
+            [
+                _dated_v3(
+                    "res-canceled",
+                    [_dated_seg("listing-001", "2026-06-13", "2026-06-15")],
+                    status="canceled",
+                ),
+            ],
+            [_dated_listing("listing-001", "")],
+        )
+
+        projection = _published(data, "listing-001", "res-canceled")
+        assert projection.status == "canceled"
+        assert projection.reservation_status is None
+        assert projection.checkout_indeterminate is False
+
+    async def test_history_window_unchanged(
+        self,
+        hass: HomeAssistant,
+        freezer: FrozenDateTimeFactory,
+    ) -> None:
+        """Classification never trims the history window (FR-011)."""
+        freezer.move_to(_NOW)
+        stays = self._three_stays()[:2]
+        listing = _dated_listing("listing-001", "")
+
+        narrow = await _cutoff_publish(hass, stays, [listing], past_days=1)
+
+        assert {r.id for r in narrow.get("listing-001", [])} == {"res-0615"}
+        projection = _published(narrow, "listing-001", "res-0615")
+        assert projection.status == "unknown"
+        assert projection.reservation_status == "confirmed"
+        assert projection.checkout_indeterminate is True
+
+
+class TestCheckoutOutcome:
+    """The pure checkout classification helper (016 FR-002 to FR-005)."""
+
+    @pytest.mark.parametrize("check_out_local", [None, "not-a-date", "2026-6-15"])
+    @pytest.mark.parametrize("zone", [None, ZoneInfo("UTC")])
+    def test_no_checkout_is_indeterminate(
+        self,
+        check_out_local: str | None,
+        zone: ZoneInfo | None,
+    ) -> None:
+        """Without a date or an instant nothing is decided (FR-005)."""
+        outcome = coordinator_module._checkout_outcome(
+            None,
+            check_out_local,
+            zone,
+            _NOW,
+        )
+        assert outcome == "indeterminate"
+
+    @pytest.mark.parametrize(
+        ("offset", "expected"),
+        [(timedelta(minutes=-1), "pending"), (timedelta(0), "past")],
+    )
+    def test_exact_instant(self, offset: timedelta, expected: str) -> None:
+        """An exact checkout decides at its instant (FR-002)."""
+        check_out = datetime(2026, 6, 15, 11, 0, tzinfo=UTC)
+        outcome = coordinator_module._checkout_outcome(
+            check_out,
+            "2026-06-15",
+            None,
+            check_out + offset,
+        )
+        assert outcome == expected
+
+    @pytest.mark.parametrize(
+        ("check_out_local", "expected"),
+        [("2026-06-14", "past"), ("2026-06-15", "pending")],
+    )
+    def test_verified_zone_date(self, check_out_local: str, expected: str) -> None:
+        """A verified zone decides on the local date (FR-003)."""
+        outcome = coordinator_module._checkout_outcome(
+            None,
+            check_out_local,
+            ZoneInfo("UTC"),
+            _NOW,
+        )
+        assert outcome == expected
+
+    @pytest.mark.parametrize(
+        ("check_out_local", "expected"),
+        [
+            ("2026-06-14", "past"),
+            ("2026-06-15", "indeterminate"),
+            ("2026-06-16", "pending"),
+        ],
+    )
+    def test_unverified_zone_date(self, check_out_local: str, expected: str) -> None:
+        """Without a zone every offset must agree (FR-004)."""
+        outcome = coordinator_module._checkout_outcome(
+            None,
+            check_out_local,
+            None,
+            _NOW,
+        )
+        assert outcome == expected
+
+
+class TestCheckoutCutoffSegments:
+    """Segment choice under the checkout cutoff (016 FR-008, US4)."""
+
+    async def test_return_stay_prefers_pending_segment(
+        self,
+        hass: HomeAssistant,
+        freezer: FrozenDateTimeFactory,
+    ) -> None:
+        """An A -> B -> A stay projects its pending A segment (US4-S1)."""
+        freezer.move_to(_NOW)
+        data = await _cutoff_publish(
+            hass,
+            [
+                _dated_v3(
+                    "res-return",
+                    [
+                        _dated_seg("listing-001", "2026-06-13", "2026-06-15"),
+                        _dated_seg(
+                            "listing-002",
+                            "2026-06-15",
+                            "2026-06-17",
+                            position=1,
+                        ),
+                        _dated_seg(
+                            "listing-001",
+                            "2026-06-17",
+                            "2026-06-19",
+                            position=2,
+                        ),
+                    ],
+                ),
+            ],
+            [
+                _dated_listing("listing-001", ""),
+                _dated_listing("listing-002", ""),
+            ],
+        )
+
+        projection = _published(data, "listing-001", "res-return")
+        assert projection.check_in_local == "2026-06-17"
+        assert projection.check_out_local == "2026-06-19"
+        assert projection.status == "unknown"
+        assert projection.reservation_status == "confirmed"
+        assert projection.checkout_indeterminate is False
+
+    async def test_earliest_indeterminate_segment(
+        self,
+        hass: HomeAssistant,
+        freezer: FrozenDateTimeFactory,
+    ) -> None:
+        """The earliest indeterminate segment wins over the latest."""
+        freezer.move_to(datetime(2026, 6, 16, 11, 0, tzinfo=UTC))
+        segments = [
+            replace(
+                _dated_seg("unit-0", "2026-06-10", "2026-06-12"),
+                parent_listing_id="listing-p",
+            ),
+            replace(
+                _dated_seg("unit-1", "2026-06-13", "2026-06-15", position=1),
+                parent_listing_id="listing-p",
+            ),
+            replace(
+                _dated_seg("unit-2", "2026-06-14", "2026-06-16", position=2),
+                parent_listing_id="listing-p",
+            ),
+        ]
+        data = await _cutoff_publish(
+            hass,
+            [_dated_v3("res-units", segments)],
+            [_dated_listing("listing-p", "")],
+        )
+
+        projection = _published(data, "listing-p", "res-units")
+        assert projection.check_in_local == "2026-06-13"
+        assert projection.check_out_local == "2026-06-15"
+        assert projection.status == "unknown"
+        assert projection.reservation_status == "confirmed"
+        assert projection.checkout_indeterminate is True
+
+    async def test_segment_per_listing(
+        self,
+        hass: HomeAssistant,
+        freezer: FrozenDateTimeFactory,
+    ) -> None:
+        """Each listing classifies its own segment (US4-S2)."""
+        freezer.move_to(_NOW)
+        data = await _cutoff_publish(
+            hass,
+            [
+                _dated_v3(
+                    "res-move",
+                    [
+                        _dated_seg("listing-001", "2026-06-10", "2026-06-12"),
+                        _dated_seg(
+                            "listing-002",
+                            "2026-06-12",
+                            "2026-06-20",
+                            position=1,
+                        ),
+                    ],
+                ),
+            ],
+            [
+                _dated_listing("listing-001", ""),
+                _dated_listing("listing-002", ""),
+            ],
+        )
+
+        ended = _published(data, "listing-001", "res-move")
+        assert (ended.status, ended.reservation_status) == ("checked_out", None)
+        assert ended.checkout_indeterminate is False
+        pending = _published(data, "listing-002", "res-move")
+        assert pending.status == "unknown"
+        assert pending.reservation_status == "confirmed"
+        assert pending.checkout_indeterminate is False
+
+    async def test_verified_and_unverified_listings(
+        self,
+        hass: HomeAssistant,
+        freezer: FrozenDateTimeFactory,
+    ) -> None:
+        """One checkout date is decided per listing zone (US4-S3)."""
+        freezer.move_to(_NOW)
+        data = await _cutoff_publish(
+            hass,
+            [
+                _dated_v3(
+                    "res-verified",
+                    [_dated_seg("listing-001", "2026-06-13", "2026-06-15")],
+                ),
+                _dated_v3(
+                    "res-unverified",
+                    [_dated_seg("listing-002", "2026-06-13", "2026-06-15")],
+                ),
+            ],
+            [
+                _dated_listing("listing-001", "UTC"),
+                _dated_listing("listing-002", ""),
+            ],
+        )
+
+        verified = _published(data, "listing-001", "res-verified")
+        assert verified.status == "unknown"
+        assert verified.checkout_indeterminate is False
+        unverified = _published(data, "listing-002", "res-unverified")
+        assert unverified.status == "unknown"
+        assert unverified.checkout_indeterminate is True
