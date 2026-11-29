@@ -1,0 +1,22 @@
+---
+# SPDX-FileCopyrightText: 2026 Andrew Grimberg <tykeal@bardicgrove.org>
+# SPDX-License-Identifier: Apache-2.0
+
+fixes:
+  - |
+    Legacy bootstrap identity evidence is no longer discarded when a
+    reservation ages out of the refresh window, so increasing
+    ``past_days`` cannot bring a reservation back without the evidence
+    needed to cross-check its identity (#327). Conflict-only evidence
+    the v3 search never recorded is kept the same way.
+upgrade:
+  - |
+    Entries upgraded from a release that could already have discarded
+    legacy bootstrap evidence record a cut-off two days after their
+    first start on this release. While such an entry uses the v3 path,
+    a reservation write, including a by-ID recovery write, is refused
+    unless the reservation is proven to check out after that cut-off;
+    the refusal names only the reservation and is not retried.
+    Reservations checking out later are unaffected, so the refusal
+    fades out on its own. Removing and re-adding the integration entry
+    starts a fresh baseline without a cut-off.
