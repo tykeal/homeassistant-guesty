@@ -107,9 +107,11 @@ to 2026-06-20 select the 2026-06-14 stay and list all three.
   eligible candidates are unchanged.
 - **Evaluation instant**: the cutoff is evaluated when data is published,
   like every other status transition the integration polls. A checkout
-  passing between two refreshes is reflected at the next refresh, at most
-  one reservation scan interval later. Time-driven republication between
-  refreshes is out of scope for this feature.
+  passing between two publications is reflected at the next completed
+  publication, accepted or stale. That is normally one reservation scan
+  interval later, but refresh execution and API retry back-off can delay
+  it further, so the interval is not a maximum. Time-driven republication
+  between refreshes is out of scope for this feature.
 - **Hostaway #285** used date-only handling scoped to one attribute that
   retains malformed values. Guesty already rejects malformed records at
   ingest and already decides expiry in the projection that both
@@ -298,7 +300,11 @@ with verified and unverified zones and check each listing's projection.
   DST gaps and folds cannot change them.
 - **FR-011**: The configured history window, reservation identity,
   write eligibility and routing, status and cancellation mapping, stale
-  display and entity availability MUST be unchanged.
+  display and entity availability rules MUST be unchanged. Every sensor
+  that uses the shared selection, including the financial sensors, MUST
+  follow FR-007; a financial sensor whose newly selected reservation has
+  no money data becomes unavailable under its existing rule, rather than
+  keeping the previous selection.
 - **FR-012**: Reservation sensor attributes MUST keep their names and
   shapes; no attribute is added or removed.
 - **FR-013**: The README and the unverified-timezone repair notice MUST
@@ -339,5 +345,7 @@ with verified and unverified zones and check each listing's projection.
   the UTC date.
 - Guesty's lifecycle status may lag reality; the live occurrence of
   stale `confirmed` or `checked_in` statuses is unconfirmed (#297).
-- The reservation scan interval bounds how late a transition appears;
-  time-driven republication is out of scope.
+- A transition appears at the next completed publication, normally one
+  reservation scan interval later but possibly later when refresh
+  execution or API retries take longer; time-driven republication is out
+  of scope.
