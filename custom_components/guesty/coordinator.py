@@ -2338,38 +2338,54 @@ def _verified_timezone(
     return zones.get(listing.timezone)
 
 
-def _checkout_expired(
+_CheckoutOutcome = Literal["past", "pending", "indeterminate"]
+
+# The IANA offset range: no listing's local date can be outside the
+# dates these offsets give at the same instant (016 research R2).
+_EARLIEST_LOCAL_OFFSET = timedelta(hours=-12)
+_LATEST_LOCAL_OFFSET = timedelta(hours=14)
+
+
+def _checkout_outcome(
     check_out: datetime | None,
     check_out_local: str | None,
     zone: ZoneInfo | None,
     now: datetime,
-) -> bool:
-    """Test whether a stay has conclusively ended (FR-004, R4).
+) -> _CheckoutOutcome:
+    """Classify a stay's checkout at the publication instant (016).
 
-    An exact checkout instant decides on its own. A date-only
-    checkout has ended once its date is before the listing's local
-    date in a verified zone; on that date itself the exact time is
-    unknown, so the stay is not yet history (FR-004a). Without a
-    verified zone the date must be more than a day before the UTC
-    date, because some real zone may still be on it (R4 decision 5).
+    An exact checkout instant decides on its own (FR-002). A
+    date-only checkout in a verified zone has passed once its date
+    is before the listing's local date; on that date the exact time
+    is unknown, so the stay is still pending (FR-003). Without a
+    verified zone the date is past only when it is before the local
+    date in every real zone, and pending only when it is on or after
+    the local date in every real zone; otherwise it is indeterminate
+    (FR-004). Only calendar dates are compared (FR-010). Without a
+    date or an instant nothing can be decided (FR-005).
 
     Args:
         check_out: The exact checkout instant, if known.
         check_out_local: The listing-local checkout date, if known.
         zone: The verified listing timezone, or None.
-        now: The refresh instant.
+        now: The publication instant.
 
     Returns:
-        True only when the stay has conclusively ended.
+        ``past``, ``pending`` or ``indeterminate``.
     """
     if check_out is not None:
-        return now >= check_out
+        return "past" if now >= check_out else "pending"
     check_out_date = _parse_local_date(check_out_local)
     if check_out_date is None:
-        return False
+        return "indeterminate"
     if zone is not None:
-        return check_out_date < now.astimezone(zone).date()
-    return check_out_date < now.astimezone(UTC).date() - timedelta(days=1)
+        return "past" if check_out_date < now.astimezone(zone).date() else "pending"
+    now_utc = now.astimezone(UTC)
+    if check_out_date < (now_utc + _EARLIEST_LOCAL_OFFSET).date():
+        return "past"
+    if check_out_date >= (now_utc + _LATEST_LOCAL_OFFSET).date():
+        return "pending"
+    return "indeterminate"
 
 
 def _parse_local_date(value: str | None) -> date | None:
@@ -2527,7 +2543,10 @@ def _project(
     Either way a temporal status whose checkout has conclusively
     passed is published as ``checked_out`` (FR-004), and one with
     unknown exact timing as ``unknown`` with its source lifecycle
-    kept apart, so no occupancy is claimed (FR-004a).
+    kept apart, so no occupancy is claimed (FR-004a). Every
+    projection sets ``checkout_indeterminate`` explicitly: it is True
+    only on such an ``unknown`` projection whose checkout may already
+    have passed in an unverified zone (016 FR-006).
 
     Args:
         reservation: The reservation to project.
@@ -2556,13 +2575,15 @@ def _project(
             projected = reservation
         else:
             projected = replace(reservation, listing_id=listing_id, stay=())
+        if projected.checkout_indeterminate:
+            projected = replace(projected, checkout_indeterminate=False)
         if reservation.status not in _TEMPORAL_STATUSES:
             return projected
         if reservation.is_v3:
             zone = (
                 _zone_of(reservation.stay[0].listing_id) if reservation.stay else None
             )
-            expired = _checkout_expired(
+            outcome = _checkout_outcome(
                 reservation.check_out,
                 reservation.check_out_local,
                 zone,
@@ -2570,8 +2591,8 @@ def _project(
             )
         else:
             # Legacy instants are exact, so only they can end a stay.
-            expired = _checkout_expired(reservation.check_out, None, None, now)
-        if expired:
+            outcome = _checkout_outcome(reservation.check_out, None, None, now)
+        if outcome == "past":
             return replace(
                 projected,
                 status="checked_out",
@@ -2582,15 +2603,18 @@ def _project(
                 projected,
                 status="unknown",
                 reservation_status=reservation.status,
+                checkout_indeterminate=outcome == "indeterminate",
             )
         return projected
 
     segment = _select_segment(segments, now, _zone_of)
-    status = _segment_status(
-        reservation.status,
-        segment,
-        now,
-        _zone_of(segment.listing_id),
+    zone = _zone_of(segment.listing_id)
+    status = _segment_status(reservation.status, segment, now, zone)
+    indeterminate = (
+        reservation.status in _TEMPORAL_STATUSES
+        and status == "unknown"
+        and _checkout_outcome(segment.check_out, segment.check_out_local, zone, now)
+        == "indeterminate"
     )
     return replace(
         reservation,
@@ -2604,6 +2628,7 @@ def _project(
         nights_count=_segment_nights(segment),
         reservation_status=(reservation.status if status == "unknown" else None),
         stay=(),
+        checkout_indeterminate=indeterminate,
     )
 
 
@@ -2618,8 +2643,9 @@ def _select_segment(
     collapsed into one span, because an A -> B -> A stay would then
     cover the guest's time in B. The timed interval containing the
     refresh instant wins, else the earliest future timed one, else
-    the earliest date-only one that has not conclusively ended, else
-    the latest past one (data-model.md 3.1, FR-004).
+    the earliest date-only one whose checkout is pending, else the
+    earliest date-only one whose checkout is indeterminate, else the
+    latest past one (data-model.md 3.1, FR-004; 016 FR-008).
 
     Args:
         segments: The listing's segments, in payload order.
@@ -2654,24 +2680,28 @@ def _select_segment(
         if segment.check_in > now:
             return segment
     unknown = [segment for segment in segments if segment not in timed]
-    pending = [
-        segment
-        for segment in unknown
-        if not _checkout_expired(
-            segment.check_out,
-            segment.check_out_local,
-            zone_of(segment.listing_id) if zone_of is not None else None,
-            now,
-        )
-    ]
-    if pending:
-        return min(
-            pending,
-            key=lambda segment: (
-                _parse_local_date(segment.check_in_local) or date.max,
-                segment.raw_position,
+    classified = [
+        (
+            segment,
+            _checkout_outcome(
+                segment.check_out,
+                segment.check_out_local,
+                zone_of(segment.listing_id) if zone_of is not None else None,
+                now,
             ),
         )
+        for segment in unknown
+    ]
+    for wanted in ("pending", "indeterminate"):
+        tier = [segment for segment, outcome in classified if outcome == wanted]
+        if tier:
+            return min(
+                tier,
+                key=lambda segment: (
+                    _parse_local_date(segment.check_in_local) or date.max,
+                    segment.raw_position,
+                ),
+            )
     return max(
         ordered + unknown,
         key=lambda segment: (
@@ -2713,7 +2743,10 @@ def _segment_status(
     """
     if status not in _TEMPORAL_STATUSES:
         return status
-    if _checkout_expired(segment.check_out, segment.check_out_local, zone, now):
+    if (
+        _checkout_outcome(segment.check_out, segment.check_out_local, zone, now)
+        == "past"
+    ):
         return "checked_out"
     if (
         segment.check_in is None

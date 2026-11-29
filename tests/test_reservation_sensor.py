@@ -43,6 +43,7 @@ from custom_components.guesty.const import (
 from custom_components.guesty.sensor import (
     _STATUS_PRIORITY,
     _build_attributes,
+    _build_upcoming,
     _derive_state,
     _select_reservation,
 )
@@ -4813,6 +4814,7 @@ class TestExpiryBeforeUpcomingLimit:
             ("multi_v3_date_only", "unknown"),
         ],
     )
+    @pytest.mark.parametrize("expired_status", ["confirmed", "checked_in"])
     async def test_future_stay_survives_eleven_expired(
         self,
         hass: HomeAssistant,
@@ -4820,6 +4822,7 @@ class TestExpiryBeforeUpcomingLimit:
         freezer: FrozenDateTimeFactory,
         shape: str,
         expected_state: str,
+        expired_status: str,
     ) -> None:
         """Expiry runs before the ten-item upcoming limit.
 
@@ -4833,11 +4836,12 @@ class TestExpiryBeforeUpcomingLimit:
         ids = [f"res-{index:02d}" for index in range(11)] + ["res-future"]
         reservations: list[GuestyReservation] = []
         for res_id, (start, end) in zip(ids, spans, strict=True):
+            status = "confirmed" if res_id == "res-future" else expired_status
             if shape == "legacy":
                 reservations.append(
                     _make_reservation(
                         res_id=res_id,
-                        status="confirmed",
+                        status=status,
                         check_in=_at(start, 15),
                         check_out=_at(end, 11),
                         confirmation_code=f"CONF-{res_id}",
@@ -4870,7 +4874,7 @@ class TestExpiryBeforeUpcomingLimit:
                 GuestyReservation(
                     id=res_id,
                     listing_id="listing-001",
-                    status="confirmed",
+                    status=status,
                     check_in=None,
                     check_out=None,
                     confirmation_code=f"CONF-{res_id}",
@@ -4902,3 +4906,460 @@ class TestExpiryBeforeUpcomingLimit:
         state = hass.states.get(_STATUS_ENTITY)
         assert state is not None
         assert state.state == expected_state
+
+    async def test_unverified_zone_stays_do_not_starve(
+        self,
+        hass: HomeAssistant,
+        sample_listing: GuestyListing,
+        freezer: FrozenDateTimeFactory,
+    ) -> None:
+        """Stays past in every zone free the ten slots (016 US1, SC-001)."""
+        freezer.move_to(_STALE_NOW)
+        reservations = [
+            _date_only_stay(f"res-{index:02d}", "2026-06-12", "2026-06-14")
+            for index in range(11)
+        ]
+        reservations.append(_date_only_stay("res-future", "2026-06-18", "2026-06-20"))
+        entry = _make_entry(options={CONF_RESERVATIONS_API: RESERVATIONS_API_V3})
+        entry.add_to_hass(hass)
+        with stub_guesty_network(
+            listings=[_unverified(sample_listing)],
+            reservations=reservations,
+        ):
+            await hass.config_entries.async_setup(entry.entry_id)
+            await hass.async_block_till_done()
+
+        coordinator = hass.data[DOMAIN][entry.entry_id]["reservations_coordinator"]
+        rows = coordinator.data["listing-001"]
+        assert {r.status for r in rows if r.id != "res-future"} == {"checked_out"}
+        attributes = _reservation_attributes(hass)
+        assert attributes["reservation_id"] == "res-future"
+        assert [
+            item["reservation_id"] for item in attributes["upcoming_reservations"]
+        ] == ["res-future"]
+
+
+def _unverified(listing: GuestyListing) -> GuestyListing:
+    """Drop a listing's timezone and default stay times.
+
+    Args:
+        listing: The listing to adjust.
+
+    Returns:
+        The listing without a verified zone, so stays stay date-only.
+    """
+    return replace(
+        listing,
+        timezone="UTC",
+        timezone_explicit=False,
+        check_in_time=None,
+        check_out_time=None,
+    )
+
+
+def _date_only_stay(
+    res_id: str,
+    check_in_local: str,
+    check_out_local: str,
+    *,
+    status: str = "confirmed",
+    listing_id: str = "listing-001",
+) -> GuestyReservation:
+    """Build a single-segment v3 stay carrying local dates only.
+
+    Args:
+        res_id: Reservation identifier.
+        check_in_local: Listing-local check-in date.
+        check_out_local: Listing-local check-out date.
+        status: Mapped reservation status.
+        listing_id: Listing the stay belongs to.
+
+    Returns:
+        The reservation.
+    """
+    segment = GuestyStaySegment(
+        listing_id=listing_id,
+        check_in=None,
+        check_out=None,
+        check_in_local=check_in_local,
+        check_out_local=check_out_local,
+        guests_count=2,
+    )
+    return GuestyReservation(
+        id=res_id,
+        listing_id=listing_id,
+        status=status,
+        check_in=None,
+        check_out=None,
+        confirmation_code=f"CONF-{res_id}",
+        check_in_local=check_in_local,
+        check_out_local=check_out_local,
+        is_v3=True,
+        raw_stay_count=1,
+        stay=(segment,),
+    )
+
+
+async def _setup_v3(
+    hass: HomeAssistant,
+    listings: list[GuestyListing],
+    reservations: list[GuestyReservation],
+) -> None:
+    """Load a v3 entry over canned listings and reservations.
+
+    Args:
+        hass: Home Assistant instance.
+        listings: Listings the network stub returns.
+        reservations: Reservations the network stub returns.
+    """
+    entry = _make_entry(options={CONF_RESERVATIONS_API: RESERVATIONS_API_V3})
+    entry.add_to_hass(hass)
+    with stub_guesty_network(listings=listings, reservations=reservations):
+        await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+
+def _status_of(hass: HomeAssistant, entity_id: str = _STATUS_ENTITY) -> str:
+    """Read a reservation status sensor's state.
+
+    Args:
+        hass: Home Assistant instance.
+        entity_id: The reservation status entity.
+
+    Returns:
+        The state string.
+    """
+    state = hass.states.get(entity_id)
+    assert state is not None
+    return state.state
+
+
+def _upcoming_ids(attributes: Mapping[str, Any]) -> list[str]:
+    """List the reservation IDs of the upcoming attribute.
+
+    Args:
+        attributes: The reservation status sensor's attributes.
+
+    Returns:
+        The listed reservation IDs, in order.
+    """
+    return [item["reservation_id"] for item in attributes["upcoming_reservations"]]
+
+
+class TestPastReservationCutoff:
+    """Indeterminate stays are neither upcoming nor preferred (016)."""
+
+    async def test_issue_example(
+        self,
+        hass: HomeAssistant,
+        sample_listing: GuestyListing,
+        freezer: FrozenDateTimeFactory,
+    ) -> None:
+        """Only the stay ahead in every zone is upcoming (US2-S1)."""
+        freezer.move_to(_STALE_NOW)
+        await _setup_v3(
+            hass,
+            [_unverified(sample_listing)],
+            [
+                _date_only_stay("res-0614", "2026-06-12", "2026-06-14"),
+                _date_only_stay("res-0615", "2026-06-13", "2026-06-15"),
+                _date_only_stay("res-0620", "2026-06-18", "2026-06-20"),
+            ],
+        )
+
+        attributes = _reservation_attributes(hass)
+        assert attributes["reservation_id"] == "res-0620"
+        assert _status_of(hass) == "unknown"
+        assert _upcoming_ids(attributes) == ["res-0620"]
+
+    async def test_indeterminate_only_is_selected(
+        self,
+        hass: HomeAssistant,
+        sample_listing: GuestyListing,
+        freezer: FrozenDateTimeFactory,
+    ) -> None:
+        """A lone indeterminate stay is shown but not upcoming (US2-S3)."""
+        freezer.move_to(_STALE_NOW)
+        await _setup_v3(
+            hass,
+            [_unverified(sample_listing)],
+            [_date_only_stay("res-0615", "2026-06-13", "2026-06-15")],
+        )
+
+        attributes = _reservation_attributes(hass)
+        assert attributes["reservation_id"] == "res-0615"
+        assert attributes["reservation_status"] == "confirmed"
+        assert _status_of(hass) == "unknown"
+        assert _upcoming_ids(attributes) == []
+
+    async def test_indeterminate_beats_history(
+        self,
+        hass: HomeAssistant,
+        sample_listing: GuestyListing,
+        freezer: FrozenDateTimeFactory,
+    ) -> None:
+        """An indeterminate stay outranks history only (US2-S4)."""
+        freezer.move_to(_STALE_NOW)
+        await _setup_v3(
+            hass,
+            [_unverified(sample_listing)],
+            [
+                _date_only_stay("res-ended", "2026-06-10", "2026-06-12"),
+                _date_only_stay(
+                    "res-canceled",
+                    "2026-06-17",
+                    "2026-06-19",
+                    status="canceled",
+                ),
+                _date_only_stay("res-0615", "2026-06-13", "2026-06-15"),
+            ],
+        )
+
+        attributes = _reservation_attributes(hass)
+        assert attributes["reservation_id"] == "res-0615"
+        assert _upcoming_ids(attributes) == []
+
+    async def test_candidate_beats_indeterminate_checked_in(
+        self,
+        hass: HomeAssistant,
+        sample_listing: GuestyListing,
+        freezer: FrozenDateTimeFactory,
+    ) -> None:
+        """A pending booking outranks an indeterminate check-in (FR-007)."""
+        freezer.move_to(_STALE_NOW)
+        await _setup_v3(
+            hass,
+            [_unverified(sample_listing)],
+            [
+                _date_only_stay(
+                    "res-in",
+                    "2026-06-13",
+                    "2026-06-15",
+                    status="checked_in",
+                ),
+                _date_only_stay("res-next", "2026-06-18", "2026-06-20"),
+            ],
+        )
+
+        attributes = _reservation_attributes(hass)
+        assert attributes["reservation_id"] == "res-next"
+        assert _upcoming_ids(attributes) == ["res-next"]
+
+    async def test_early_utc_keeps_pending_stay(
+        self,
+        hass: HomeAssistant,
+        sample_listing: GuestyListing,
+        freezer: FrozenDateTimeFactory,
+    ) -> None:
+        """Early in the UTC day today's checkout stays upcoming (US2-S2)."""
+        freezer.move_to(_STALE_NOW.replace(hour=2))
+        await _setup_v3(
+            hass,
+            [_unverified(sample_listing)],
+            [_date_only_stay("res-0615", "2026-06-13", "2026-06-15")],
+        )
+
+        attributes = _reservation_attributes(hass)
+        assert attributes["reservation_id"] == "res-0615"
+        assert _upcoming_ids(attributes) == ["res-0615"]
+
+    async def test_eleven_indeterminate_do_not_starve(
+        self,
+        hass: HomeAssistant,
+        sample_listing: GuestyListing,
+        freezer: FrozenDateTimeFactory,
+    ) -> None:
+        """Indeterminate stays never use up the ten slots (FR-009)."""
+        freezer.move_to(_STALE_NOW)
+        reservations = [
+            _date_only_stay(f"res-{index:02d}", "2026-06-13", "2026-06-15")
+            for index in range(11)
+        ]
+        reservations.append(_date_only_stay("res-next", "2026-06-18", "2026-06-20"))
+        await _setup_v3(hass, [_unverified(sample_listing)], reservations)
+
+        attributes = _reservation_attributes(hass)
+        assert attributes["reservation_id"] == "res-next"
+        assert _upcoming_ids(attributes) == ["res-next"]
+
+    async def test_verified_and_unverified_listings(
+        self,
+        hass: HomeAssistant,
+        sample_listing: GuestyListing,
+        freezer: FrozenDateTimeFactory,
+    ) -> None:
+        """A verified zone keeps its checkout day upcoming (US4-S3)."""
+        freezer.move_to(_STALE_NOW)
+        verified = replace(
+            _unverified(sample_listing),
+            timezone="UTC",
+            timezone_explicit=True,
+        )
+        unverified = replace(
+            _unverified(sample_listing),
+            id="listing-002",
+            title="Lake House",
+            nickname="lake",
+        )
+        await _setup_v3(
+            hass,
+            [verified, unverified],
+            [
+                _date_only_stay("res-a", "2026-06-13", "2026-06-15"),
+                _date_only_stay(
+                    "res-b",
+                    "2026-06-13",
+                    "2026-06-15",
+                    listing_id="listing-002",
+                ),
+            ],
+        )
+
+        attributes = _reservation_attributes(hass)
+        assert attributes["reservation_id"] == "res-a"
+        assert _upcoming_ids(attributes) == ["res-a"]
+        lake = hass.states.get("sensor.lake_house_reservation_status")
+        assert lake is not None
+        assert lake.attributes["reservation_id"] == "res-b"
+        assert _upcoming_ids(lake.attributes) == []
+
+    @pytest.mark.parametrize("with_money", [True, False])
+    def test_financial_sensor_follows_selection(self, with_money: bool) -> None:
+        """Money sensors read the candidate, not the marked record."""
+        from unittest.mock import MagicMock
+
+        from custom_components.guesty.sensor import (
+            RESERVATION_FINANCIAL_DESCRIPTIONS,
+            GuestyFinancialSensor,
+        )
+
+        marked = _make_reservation(
+            res_id="res-marked",
+            status="unknown",
+            reservation_status="checked_in",
+            checkout_indeterminate=True,
+            money=GuestyMoney(total_paid=999.0, balance_due=0.0, currency="EUR"),
+        )
+        candidate = _make_reservation(
+            res_id="res-candidate",
+            status="confirmed",
+            check_in=_rel(3, 15),
+            check_out=_rel(5, 11),
+            money=(
+                GuestyMoney(total_paid=100.0, balance_due=10.0, currency="USD")
+                if with_money
+                else None
+            ),
+        )
+        res_coordinator = MagicMock()
+        res_coordinator.data = {"listing-001": [marked, candidate]}
+        res_coordinator.last_update_success = True
+        listings_coordinator = MagicMock()
+        listings_coordinator.data = {"listing-001": MagicMock()}
+        entry = _make_entry(
+            options={CONF_RESERVATIONS_API: RESERVATIONS_API_LEGACY},
+        )
+        sensor = GuestyFinancialSensor(
+            coordinator=res_coordinator,
+            listings_coordinator=listings_coordinator,
+            listing_id="listing-001",
+            entry=entry,
+            description=RESERVATION_FINANCIAL_DESCRIPTIONS[0],
+        )
+
+        if with_money:
+            assert sensor.available is True
+            assert sensor.native_value == 100.0
+        else:
+            assert sensor.available is False
+            assert sensor.native_value is None
+
+
+class TestSelectionRank:
+    """Selection rank and upcoming filter of the marker (016 FR-007)."""
+
+    @staticmethod
+    def _record(
+        res_id: str,
+        status: str,
+        *,
+        reservation_status: str | None = None,
+        marked: bool = False,
+    ) -> GuestyReservation:
+        """Build a dated record for ranking.
+
+        Args:
+            res_id: Reservation identifier.
+            status: Published status.
+            reservation_status: Source lifecycle, if kept apart.
+            marked: Whether the checkout is indeterminate.
+
+        Returns:
+            The record.
+        """
+        return _make_reservation(
+            res_id=res_id,
+            status=status,
+            reservation_status=reservation_status,
+            checkout_indeterminate=marked,
+        )
+
+    @pytest.mark.parametrize(
+        ("other", "winner"),
+        [
+            (("checked_in", None), "other"),
+            (("confirmed", None), "other"),
+            (("unknown", "confirmed"), "other"),
+            (("checked_out", None), "marked"),
+            (("canceled", None), "marked"),
+            (("inquiry", None), "marked"),
+        ],
+    )
+    @pytest.mark.parametrize("source", ["confirmed", "checked_in"])
+    def test_marked_rank(
+        self,
+        other: tuple[str, str | None],
+        winner: str,
+        source: str,
+    ) -> None:
+        """A marked record ranks after every candidate, before history."""
+        marked = self._record(
+            "marked",
+            "unknown",
+            reservation_status=source,
+            marked=True,
+        )
+        rival = self._record("other", other[0], reservation_status=other[1])
+
+        for order in ([marked, rival], [rival, marked]):
+            selected = _select_reservation(order)
+            assert selected is not None
+            assert selected.id == winner
+
+    def test_ties_keep_published_order(self) -> None:
+        """Equally ranked marked records keep the published order."""
+        first = self._record(
+            "first", "unknown", reservation_status="checked_in", marked=True
+        )
+        second = self._record(
+            "second", "unknown", reservation_status="confirmed", marked=True
+        )
+
+        for order in ([first, second], [second, first]):
+            selected = _select_reservation(order)
+            assert selected is not None
+            assert selected.id == order[0].id
+
+    def test_upcoming_skips_marked_before_limit(self) -> None:
+        """Marked records are filtered before the ten-item limit (FR-009)."""
+        marked = [
+            self._record(
+                f"m{index:02d}", "unknown", reservation_status="confirmed", marked=True
+            )
+            for index in range(11)
+        ]
+        pending = self._record("pending", "confirmed")
+
+        upcoming = _build_upcoming([*marked, pending])
+
+        assert [item["reservation_id"] for item in upcoming] == ["pending"]

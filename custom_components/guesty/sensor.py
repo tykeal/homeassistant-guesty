@@ -310,7 +310,10 @@ def _select_reservation(
 
     Priority: checked_in > confirmed > checked_out > canceled.
     Unknown statuses are treated as lowest priority but still
-    returned when they are the only reservation.
+    returned when they are the only reservation. A stay whose
+    checkout may already have passed in an unverified timezone ranks
+    after every confirmed or checked-in candidate and before history
+    (016 FR-007). Equally ranked records keep the published order.
 
     Args:
         reservations: Sorted list of reservations for a listing.
@@ -322,17 +325,20 @@ def _select_reservation(
         return None
 
     best: GuestyReservation | None = None
-    best_priority = len(_STATUS_PRIORITY) + 1
+    best_rank = (len(_STATUS_PRIORITY) + 1, 0)
 
     for reservation in reservations:
-        priority_status = reservation.reservation_status or reservation.status
-        priority = _STATUS_PRIORITY.get(
-            priority_status,
-            len(_STATUS_PRIORITY),
-        )
-        if priority < best_priority:
+        if reservation.checkout_indeterminate:
+            rank = (_STATUS_PRIORITY["confirmed"], 1)
+        else:
+            priority_status = reservation.reservation_status or reservation.status
+            rank = (
+                _STATUS_PRIORITY.get(priority_status, len(_STATUS_PRIORITY)),
+                0,
+            )
+        if rank < best_rank:
             best = reservation
-            best_priority = priority
+            best_rank = rank
 
     return best
 
@@ -505,7 +511,10 @@ def _build_upcoming(
     status (i.e., actually upcoming or active, not past), including
     the currently selected reservation. Expired stays were already
     published as ``checked_out`` without a source lifecycle, so they
-    can never use up the limit (FR-004c, SC-003).
+    can never use up the limit (FR-004c, SC-003). A stay whose
+    checkout may already have passed in an unverified timezone is
+    not upcoming either, and is skipped before the limit (016
+    FR-009).
 
     Args:
         reservations: All reservations for this listing.
@@ -519,7 +528,7 @@ def _build_upcoming(
     upcoming: list[dict[str, Any]] = []
     for res in reservations:
         lifecycle_status = res.reservation_status or res.status
-        if lifecycle_status not in _UPCOMING_STATUSES:
+        if lifecycle_status not in _UPCOMING_STATUSES or res.checkout_indeterminate:
             continue
         upcoming.append(
             {
