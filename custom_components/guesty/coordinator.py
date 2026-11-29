@@ -611,6 +611,7 @@ class ReservationsCoordinator(
             past_days=lambda: int(
                 entry.options.get(CONF_PAST_DAYS, DEFAULT_PAST_DAYS),
             ),
+            reservations_path=lambda: self.reservations_path,
         )
         self.reservations_path = resolve_reservations_api(
             entry.options.get(
@@ -1470,6 +1471,24 @@ class ReservationsCoordinator(
                 if listing is not None and listing.timezone_explicit:
                     await self._async_timezone(listing.timezone)
         return _resolve_v3_timing(reservations, listings, self._zone_cache)
+
+    def resolve_record_timing(
+        self, reservation: GuestyReservation
+    ) -> GuestyReservation:
+        """Resolve one v3 record's timing from already cached zones.
+
+        Unlike a refresh this loads no zone and sends no request, so
+        a listing whose zone is not cached stays date-only.
+
+        Args:
+            reservation: A record parsed from a by-ID read.
+
+        Returns:
+            The record with each segment resolved where possible.
+        """
+        return _resolve_v3_timing(
+            (reservation,), self._timing_listings(), self._zone_cache
+        )[0]
 
     def _timing_listings(self) -> Mapping[str, GuestyListing]:
         """Return the full fetched listing map without changing selection.

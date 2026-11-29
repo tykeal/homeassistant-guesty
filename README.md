@@ -203,8 +203,22 @@ which booking a confirmation code belongs to:
   entry. A separate warning notice appears when the record is nearly
   full.
 
-Neither refusal starts the one-time refresh described above, and
-neither sends any request to Guesty.
+One more refusal applies only to entries upgraded from a release that
+could discard the one-time legacy evidence once a reservation aged out
+of `past_days`:
+
+- **Reservation may predate discarded evidence**: on the first start
+  after upgrading, such an entry records a cut-off two days later. On
+  the `v3` path, a write to a reservation that is not proven to check
+  out after that cut-off is refused, because the evidence that would
+  cross-check its identity may already be gone. Reservations checking
+  out later are unaffected, so the refusal fades out on its own; new
+  entries never have a cut-off. Removing and re-adding the integration
+  entry starts a fresh baseline without one.
+
+None of these refusals starts the one-time refresh described above,
+and none sends any request to Guesty or changes what is published.
+Refused writes are not retried.
 
 If you need writes back immediately, roll back to `legacy`.
 
@@ -224,14 +238,17 @@ proves it is actionable:
   conflicting evidence for that reservation from rejected records;
 - a record that passes the same validation as a refreshed one;
 - for a reservation the search returned without a code, the same
-  listings as the record the search returned.
+  listings as the record the search returned;
+- for an entry with the upgrade cut-off described above, a stay proven
+  by the record itself to check out after that cut-off.
 
 The lookup is never attempted for a reservation the last refresh
 rejected, a reservation the legacy API has confirmed no longer exists,
 a reservation whose data came from the legacy lookup fallback, writes
-made on the `legacy` path, listing custom-field writes, or while
-either refusal described above is in effect. The lookup and the write
-are each sent at most once and are never retried.
+made on the `legacy` path, listing custom-field writes, or while the
+revalidating or identity-evidence refusal described above is in
+effect. The lookup and the write are each sent at most once and are
+never retried.
 
 Nothing learned from the lookup is kept: the reservation is not
 published as an entity, its code is not added to the identity cache,
@@ -250,6 +267,10 @@ or any guest data:
   changed before the write; retry after the next refresh.
 - `found but refused` (`identity_conflict`): review the reservation in
   Guesty; its identity conflicts with known evidence.
+- `found but refused` (`upgrade_watermark`): the reservation may
+  predate identity evidence an earlier release discarded; review it in
+  Guesty. Retrying does not help; removing and re-adding the entry
+  clears the cut-off.
 - `by-ID read failed` (`authentication`): check the integration
   credentials.
 - `by-ID read failed` (`rate_limit`): Guesty rate-limited the lookup;

@@ -71,7 +71,10 @@ from custom_components.guesty.coordinator import (
     RESERVATION_SEARCH_REJECTED_MESSAGE,
     ReservationSearchRejected,
 )
-from custom_components.guesty.identity import ConflictOnlyEvidence
+from custom_components.guesty.identity import (
+    ConflictOnlyEvidence,
+    reservation_check_out_lower_bound,
+)
 
 if TYPE_CHECKING:
     from homeassistant.config_entries import ConfigEntry
@@ -731,6 +734,10 @@ _BY_ID_HINTS: Final[Mapping[str, str]] = {
     "identity_conflict": (
         "the reservation's identity conflicts with known evidence; review it in Guesty"
     ),
+    "upgrade_watermark": (
+        "the reservation may predate identity evidence from an earlier release; "
+        "review it in Guesty"
+    ),
 }
 _BY_ID_UNKNOWN_WRITE: Final[str] = (
     "The reservation write may have reached Guesty; it was not retried. "
@@ -983,7 +990,8 @@ def _authorize_by_id_record(
         raise refuse("malformed") from None
     if verdict != "valid":
         raise refuse("malformed")
-    if GuestyReservation.from_v3_api_dict(dict(raw)) is None:
+    parsed = GuestyReservation.from_v3_api_dict(dict(raw))
+    if parsed is None:
         raise refuse("malformed")
     notes: Mapping[str, object] | None = None
     if action_type == SERVICE_ADD_NOTE:
@@ -1030,6 +1038,16 @@ def _authorize_by_id_record(
             or pairs != record.listing_ids
         ):
             raise refuse("identity_conflict")
+    watermark = coordinator.identity.upgrade_watermark
+    if watermark is not None:
+        try:
+            bound = reservation_check_out_lower_bound(
+                coordinator.resolve_record_timing(parsed)
+            )
+        except Exception:
+            bound = None
+        if bound is None or bound <= watermark:
+            raise refuse("upgrade_watermark")
     return _ByIdEvidence(
         reservation_id=reservation_id,
         qualifier=qualifier,

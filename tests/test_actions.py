@@ -16,6 +16,7 @@ from datetime import UTC, datetime, timedelta
 from types import MappingProxyType
 from typing import Any
 from unittest.mock import ANY, AsyncMock, PropertyMock, patch
+from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
@@ -117,6 +118,8 @@ from custom_components.guesty.identity import (
     REFUSAL_REVALIDATING,
     REFUSAL_UNCONFIRMED,
     REFUSAL_UNSTORED,
+    REFUSAL_UPGRADE_WATERMARK,
+    CandidateHint,
     ConflictOnlyEvidence,
 )
 from tests.conftest import (
@@ -130,6 +133,7 @@ from tests.conftest import (
     make_fetch_result,
     make_identity_reservation,
     make_identity_reservations,
+    make_listing_dict,
     make_token_response,
     make_v3_reservation,
     make_v3_search_page,
@@ -6691,6 +6695,355 @@ class TestByIdReadOutcomes:
         assert text.startswith("by-ID read failed")
         assert category in text
         assert routes.read.call_count == 0
+        assert routes.writes == 0
+
+
+def _hold_bootstrap_pair(coordinator: Any, code: str) -> None:
+    """Give the baseline one swept pair whose stay ended long ago.
+
+    Args:
+        coordinator: The reservations coordinator.
+        code: The swept confirmation code, held for ``old-1``.
+    """
+    baseline = coordinator.identity.baseline
+    baseline.continuity = CONTINUITY_VERIFIED
+    baseline.bootstrap_codes = {code: "old-1"}
+    now = datetime.now(UTC)
+    baseline.candidates = {
+        **baseline.candidates,
+        "old-1": CandidateHint(
+            timing_status="known",
+            check_in=(now - timedelta(days=120)).isoformat(),
+            check_out=(now - timedelta(days=119)).isoformat(),
+            observed_at=(now - timedelta(days=120)).isoformat(),
+        ),
+    }
+
+
+def _set_watermark(coordinator: Any, offset: timedelta) -> None:
+    """Give the loaded baseline an upgrade watermark relative to now.
+
+    Args:
+        coordinator: The reservations coordinator.
+        offset: The watermark's distance from now.
+    """
+    baseline = coordinator.identity.baseline
+    baseline.upgrade_watermark = (datetime.now(UTC) + offset).isoformat()
+
+
+def _display(coordinator: Any) -> tuple[object, ...]:
+    """Capture what the entry publishes and how entities show it.
+
+    Reservation entities are available while the coordinator's last
+    update succeeded and show stale data only while the snapshot is
+    stale, so these flags decide what they display.
+
+    Args:
+        coordinator: The reservations coordinator.
+
+    Returns:
+        The published data and the update and staleness flags.
+    """
+    return (
+        copy.deepcopy(coordinator.data),
+        coordinator.last_update_success,
+        coordinator.snapshot_stale,
+    )
+
+
+class TestUpgradeWatermarkWrites:
+    """Current targets before the watermark are refused (US2-S4, SC-002)."""
+
+    @_BY_ID_SERVICES
+    async def test_target_before_watermark_is_refused(
+        self, hass: HomeAssistant, service: str, payload: dict[str, str]
+    ) -> None:
+        """Nothing is sent, read or refreshed, and display is unchanged."""
+        entry = await _setup_entry(hass)
+        coordinator = _by_id_coordinator(hass, entry)
+        _set_watermark(coordinator, timedelta(days=10))
+        before = _display(coordinator)
+        with (
+            by_id_network(refresh=_refresh(), reservation_id="res-001") as routes,
+            pytest.raises(HomeAssistantError) as error,
+        ):
+            await _call_by_id(hass, service, payload, "res-001")
+
+        assert str(error.value) == REFUSAL_UPGRADE_WATERMARK.format(
+            reservation_id="res-001"
+        )
+        assert type(error.value.__cause__) is GuestyActionError
+        routes.fetch.assert_not_awaited()
+        assert routes.read.call_count == 0
+        assert routes.writes == 0
+        assert _display(coordinator) == before
+        assert coordinator.last_update_success
+        assert not coordinator.snapshot_stale
+
+    @_BY_ID_SERVICES
+    async def test_target_after_watermark_is_written(
+        self, hass: HomeAssistant, service: str, payload: dict[str, str]
+    ) -> None:
+        """A stay checking out after the watermark writes normally."""
+        entry = await _setup_entry(hass)
+        coordinator = _by_id_coordinator(hass, entry)
+        _set_watermark(coordinator, timedelta(days=1))
+        with by_id_network(refresh=_refresh(), reservation_id="res-001") as routes:
+            result = await _call_by_id(hass, service, payload, "res-001")
+
+        assert result == {"success": True, "target_id": "res-001"}
+        assert routes.writes == 1
+
+    async def test_fallback_served_target_is_refused_before_routing(
+        self, hass: HomeAssistant
+    ) -> None:
+        """A legacy-served target on the v3 path is refused (US2-S8)."""
+        entry = await _setup_entry(hass)
+        coordinator = _by_id_coordinator(hass, entry)
+        coordinator.fallback_served_ids = frozenset({"res-001"})
+        _set_watermark(coordinator, timedelta(days=10))
+        with (
+            by_id_network(refresh=_refresh(), reservation_id="res-001") as routes,
+            patch(
+                "custom_components.guesty.actions.select_reservation_write_route"
+            ) as route,
+        ):
+            text = await _by_id_refusal(
+                hass, "set_reservation_status", {"status": "checked_in"}, "res-001"
+            )
+
+        assert text == REFUSAL_UPGRADE_WATERMARK.format(reservation_id="res-001")
+        route.assert_not_called()
+        assert routes.writes == 0
+
+
+class TestRetainedBootstrapWrites:
+    """Held bootstrap pairs keep guarding writes (FR-003, SC-001)."""
+
+    async def test_held_pair_drives_by_id_conflict(self, hass: HomeAssistant) -> None:
+        """A by-ID record reusing a held code is refused (US1-S4)."""
+        entry = await _setup_entry(hass)
+        coordinator = _by_id_coordinator(hass, entry)
+        _hold_bootstrap_pair(coordinator, f"CONF-{_BY_ID}")
+        with by_id_network(refresh=_refresh()) as routes:
+            for _ in range(2):
+                await coordinator.async_refresh()
+                assert coordinator.last_update_success
+            text = await _by_id_refusal(
+                hass, "set_reservation_status", {"status": "checked_in"}
+            )
+
+        assert coordinator.identity.baseline.bootstrap_codes == {
+            f"CONF-{_BY_ID}": "old-1"
+        }
+        assert text.startswith("found but refused")
+        assert "identity_conflict" in text
+        assert routes.read.call_count == 1
+        assert routes.writes == 0
+
+    async def test_grown_window_abort_sends_no_write(self, hass: HomeAssistant) -> None:
+        """A returning stay that reuses a held code aborts (SC-001).
+
+        The second refresh stands in for a grown ``past_days`` window
+        bringing the old stay back under another identifier.
+        """
+        entry = await _setup_entry(hass)
+        coordinator = _by_id_coordinator(hass, entry)
+        _hold_bootstrap_pair(coordinator, "CONF-HELD")
+        with by_id_network(refresh=_refresh()):
+            await coordinator.async_refresh()
+        assert coordinator.last_update_success
+        now = datetime.now(UTC)
+        returning = replace(
+            make_identity_reservation("new-9", "CONF-HELD"),
+            check_in=now - timedelta(days=120),
+            check_out=now - timedelta(days=119),
+        )
+        with by_id_network(
+            refresh=_refresh(returning), reservation_id="res-001"
+        ) as routes:
+            await coordinator.async_refresh()
+            assert not coordinator.last_update_success
+            text = await _by_id_refusal(
+                hass, "set_reservation_status", {"status": "checked_in"}, "res-001"
+            )
+
+        assert text == REFUSAL_AMBIGUOUS
+        assert routes.read.call_count == 0
+        assert routes.writes == 0
+
+
+_WATERMARK_HINT = (
+    "the reservation may predate identity evidence from an earlier release; "
+    "review it in Guesty"
+)
+# The by-ID record checks out 2025-08-05 at 11:00 in New York, which
+# is 15:00 UTC; without a cached zone only the 2025-08-04 floor holds.
+_KNOWN_CHECK_OUT = datetime(2025, 8, 5, 15, 0, tzinfo=UTC)
+_FLOOR = datetime(2025, 8, 4, tzinfo=UTC)
+
+
+class TestByIdUpgradeWatermark:
+    """A by-ID record must check out after the watermark (T021)."""
+
+    @staticmethod
+    async def _setup(
+        hass: HomeAssistant,
+        watermark: datetime | None,
+        *,
+        zone_cached: bool = True,
+    ) -> Any:
+        """Load a verified entry holding an upgrade watermark.
+
+        Args:
+            hass: Home Assistant instance.
+            watermark: The watermark instant, or None for none.
+            zone_cached: Whether the listing's zone is already cached.
+
+        Returns:
+            The entry's coordinator.
+        """
+        entry = await _setup_entry(hass)
+        coordinator = _by_id_coordinator(hass, entry)
+        coordinator.identity.baseline.continuity = CONTINUITY_VERIFIED
+        coordinator.identity.baseline.upgrade_watermark = (
+            None if watermark is None else watermark.isoformat()
+        )
+        listing = GuestyListing.from_api_dict(make_listing_dict(_id="listing-001"))
+        assert listing is not None
+        coordinator.listings_coordinator.timing_listings = {"listing-001": listing}
+        coordinator._zone_cache.clear()
+        if zone_cached:
+            coordinator._zone_cache["America/New_York"] = ZoneInfo("America/New_York")
+        return coordinator
+
+    @staticmethod
+    async def _write(
+        hass: HomeAssistant,
+        qualifier: str = "absent",
+        record: dict[str, Any] | None = None,
+    ) -> tuple[str | None, Any]:
+        """Set a status by ID, returning any error text and the routes.
+
+        Args:
+            hass: Home Assistant instance.
+            qualifier: ``absent`` or ``codeless``.
+            record: The by-ID record; a valid default if None.
+
+        Returns:
+            The surfaced error text, or None when written, and routes.
+        """
+        refresh = _refresh() if qualifier == "absent" else _codeless_refresh()
+        read = Response(200, json={"results": [record or make_by_id_record()]})
+        text: str | None = None
+        with by_id_network(refresh=refresh, read=read) as routes:
+            try:
+                await _call_by_id(
+                    hass, "set_reservation_status", {"status": "checked_in"}
+                )
+            except HomeAssistantError as err:
+                text = str(err)
+        routes.fetch.assert_awaited_once()
+        assert routes.read.call_count == 1
+        return text, routes
+
+    @pytest.mark.parametrize("qualifier", ["absent", "codeless"])
+    @pytest.mark.parametrize(
+        ("zone_cached", "watermark", "refused"),
+        [
+            (True, _KNOWN_CHECK_OUT, True),
+            (True, _KNOWN_CHECK_OUT - timedelta(seconds=1), False),
+            (False, _KNOWN_CHECK_OUT - timedelta(seconds=1), True),
+            (False, _FLOOR, True),
+            (False, _FLOOR - timedelta(seconds=1), False),
+        ],
+        ids=[
+            "known-at",
+            "known-after",
+            "uncached-before",
+            "floor-at",
+            "floor-after",
+        ],
+    )
+    async def test_bound_decides_the_write(
+        self,
+        hass: HomeAssistant,
+        qualifier: str,
+        zone_cached: bool,
+        watermark: datetime,
+        refused: bool,
+    ) -> None:
+        """Only a record proven to check out after it is written."""
+        coordinator = await self._setup(hass, watermark, zone_cached=zone_cached)
+        before = _display(coordinator)
+        text, routes = await self._write(hass, qualifier)
+
+        if refused:
+            assert text is not None
+            assert text.startswith("found but refused")
+            assert "upgrade_watermark" in text
+            assert _WATERMARK_HINT in text
+            assert _BY_ID in text
+            assert "CONF-" not in text
+            assert "2025" not in text
+            assert routes.writes == 0
+            assert _display(coordinator) == before
+            assert coordinator.last_update_success
+            assert not coordinator.snapshot_stale
+        else:
+            assert text is None
+            assert routes.writes == 1
+
+    async def test_no_watermark_leaves_writes_unchanged(
+        self, hass: HomeAssistant
+    ) -> None:
+        """Without a watermark even an old record is written (FR-011)."""
+        await self._setup(hass, None, zone_cached=False)
+        text, routes = await self._write(hass)
+        assert text is None
+        assert routes.writes == 1
+
+    async def test_bound_error_is_refused(self, hass: HomeAssistant) -> None:
+        """A failure computing the bound refuses the write."""
+        coordinator = await self._setup(hass, _FLOOR - timedelta(days=30))
+        with patch.object(
+            coordinator, "resolve_record_timing", side_effect=RuntimeError("boom")
+        ):
+            text, routes = await self._write(hass)
+        assert text is not None
+        assert "upgrade_watermark" in text
+        assert "boom" not in text
+        assert routes.writes == 0
+
+    async def test_undated_record_stays_malformed(self, hass: HomeAssistant) -> None:
+        """A record without segment dates keeps its 014 category."""
+        await self._setup(hass, _FLOOR - timedelta(days=30))
+        record = make_by_id_record(
+            segments=[
+                make_v3_segment(
+                    checkIn=None,
+                    checkOut=None,
+                    checkInDateLocalized=None,
+                    checkOutDateLocalized=None,
+                )
+            ]
+        )
+        text, routes = await self._write(hass, record=record)
+        assert text is not None
+        assert "malformed" in text
+        assert "upgrade_watermark" not in text
+        assert routes.writes == 0
+
+    async def test_identity_conflict_keeps_precedence(
+        self, hass: HomeAssistant
+    ) -> None:
+        """A listing mismatch is an identity conflict, not the watermark."""
+        await self._setup(hass, _KNOWN_CHECK_OUT + timedelta(days=30))
+        record = make_by_id_record(stay=[make_v3_segment(listingId="listing-other")])
+        text, routes = await self._write(hass, "codeless", record)
+        assert text is not None
+        assert "identity_conflict" in text
+        assert "upgrade_watermark" not in text
         assert routes.writes == 0
 
 

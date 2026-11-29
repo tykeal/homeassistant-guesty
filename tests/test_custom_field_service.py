@@ -82,6 +82,7 @@ from custom_components.guesty.identity import (
     REFUSAL_EVIDENCE_UNAVAILABLE,
     REFUSAL_NO_CODE,
     REFUSAL_REVALIDATING,
+    REFUSAL_UPGRADE_WATERMARK,
     ConflictOnlyEvidence,
 )
 from tests.conftest import (
@@ -5040,6 +5041,53 @@ class TestByIdRefusedWhileEvidenceNotReadyCustomField(_ByIdCustomFieldBase):
         set_field.assert_awaited_once()
         routes.fetch.assert_not_awaited()
         assert routes.read.call_count == 0
+
+
+class TestUpgradeWatermarkCustomFieldWrites(_ByIdCustomFieldBase):
+    """Custom fields honor the upgrade watermark (US2-S4, US2-S7)."""
+
+    @pytest.mark.parametrize(("days", "refused"), [(10, True), (1, False)])
+    async def test_current_target_relative_to_watermark(
+        self, hass: HomeAssistant, days: int, refused: bool
+    ) -> None:
+        """A target before the watermark is refused, after it written."""
+        coordinator = await self._setup(hass)
+        coordinator.identity.baseline.upgrade_watermark = (
+            datetime.now(UTC) + timedelta(days=days)
+        ).isoformat()
+        with by_id_network(refresh=_cf_refresh(), reservation_id="res-123") as routes:
+            if refused:
+                with pytest.raises(HomeAssistantError) as error:
+                    await self._call(hass, "res-123")
+            else:
+                result = await self._call(hass, "res-123")
+
+        routes.fetch.assert_not_awaited()
+        assert routes.read.call_count == 0
+        if refused:
+            assert str(error.value) == REFUSAL_UPGRADE_WATERMARK.format(
+                reservation_id="res-123"
+            )
+            assert type(error.value.__cause__) is GuestyActionError
+            assert routes.fields.call_count == 0
+        else:
+            assert result["result"] == "success"
+            assert routes.fields.call_count == 1
+
+    async def test_by_id_record_before_watermark_is_refused(
+        self, hass: HomeAssistant
+    ) -> None:
+        """A by-ID record not proven after the watermark is refused."""
+        coordinator = await self._setup(hass)
+        coordinator.identity.baseline.upgrade_watermark = "2025-08-04T00:00:00+00:00"
+        with by_id_network(refresh=_cf_refresh()) as routes:
+            text = await self._refusal(hass)
+
+        assert text.startswith("found but refused (upgrade_watermark)")
+        assert _DOOR_CODE not in text
+        routes.fetch.assert_awaited_once()
+        assert routes.read.call_count == 1
+        assert routes.fields.call_count == 0
 
 
 class TestByIdCustomFieldRefusals(_ByIdCustomFieldBase):

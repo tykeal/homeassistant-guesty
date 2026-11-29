@@ -88,6 +88,7 @@ from custom_components.guesty.identity import (
     MAX_BASELINE_CODES,
     REFUSAL_AMBIGUOUS,
     REFUSAL_REVALIDATING,
+    REFUSAL_UPGRADE_WATERMARK,
     CandidateHint,
     ConflictOnlyEvidence,
     IdentityBaseline,
@@ -8239,3 +8240,106 @@ class TestValidationRepairs:
         issue = _issue(hass, f"conflict_evidence_unavailable_{entry_id}")
         assert issue is not None
         assert issue.severity == ir.IssueSeverity.ERROR
+
+
+async def _unknown_timing_coordinator(
+    hass: HomeAssistant,
+) -> ReservationsCoordinator:
+    """Refresh one unknown-timing v3 stay on a verified v3 entry.
+
+    The listing's zone is the model default, which is not verified,
+    so the stay keeps only its local dates and its timing is unknown.
+
+    Args:
+        hass: Home Assistant instance.
+
+    Returns:
+        The refreshed coordinator.
+    """
+    record = _dated_v3(
+        "res-floor", [_dated_seg("listing-001", "2026-06-14", "2026-06-17")]
+    )
+    coordinator = _published_coordinator(
+        hass, [record], [_timed_listing("listing-001", timezone="")]
+    )
+    await coordinator.identity.async_load()
+    await coordinator.identity.async_store(
+        IdentityBaseline(
+            path=coordinator.reservations_path,
+            continuity=CONTINUITY_VERIFIED,
+        )
+    )
+    await coordinator.async_refresh()
+    assert coordinator.last_update_success
+    return coordinator
+
+
+class TestIdentityPathSupplier:
+    """The guard sees the configured path and stored floors (T014)."""
+
+    async def test_unknown_timing_refresh_stores_floor(
+        self, hass: HomeAssistant, freezer: FrozenDateTimeFactory
+    ) -> None:
+        """The floor is the latest local check-out minus one day."""
+        freezer.move_to(_NOW)
+        coordinator = await _unknown_timing_coordinator(hass)
+        baseline = coordinator.identity.baseline
+        assert baseline is not None
+        hint = baseline.candidates["res-floor"]
+        assert hint.timing_status == "unknown"
+        assert hint.check_out_floor == "2026-06-16"
+        assert coordinator.identity.write_refusal("res-floor") is None
+
+        baseline.upgrade_watermark = "2026-06-16T00:00:00+00:00"
+        assert coordinator.identity.write_refusal(
+            "res-floor"
+        ) == REFUSAL_UPGRADE_WATERMARK.format(reservation_id="res-floor")
+
+        baseline.upgrade_watermark = "2026-06-15T23:59:59+00:00"
+        assert coordinator.identity.write_refusal("res-floor") is None
+
+    async def test_supplier_reflects_configured_path_live(
+        self, hass: HomeAssistant, freezer: FrozenDateTimeFactory
+    ) -> None:
+        """A legacy entry is spared until its configured path is v3."""
+        freezer.move_to(_NOW)
+        coordinator = await _unknown_timing_coordinator(hass)
+        baseline = coordinator.identity.baseline
+        assert baseline is not None
+        baseline.upgrade_watermark = "2026-06-20T00:00:00+00:00"
+        baseline.path = RESERVATIONS_API_LEGACY
+        coordinator.reservations_path = RESERVATIONS_API_LEGACY
+        assert coordinator.identity.write_refusal("res-floor") is None
+
+        coordinator.reservations_path = RESERVATIONS_API_V3
+        assert coordinator.identity.write_refusal(
+            "res-floor"
+        ) == REFUSAL_UPGRADE_WATERMARK.format(reservation_id="res-floor")
+
+    @pytest.mark.parametrize("cached", [True, False])
+    async def test_resolve_record_timing_uses_cached_zones_only(
+        self, hass: HomeAssistant, cached: bool
+    ) -> None:
+        """Only a cached zone resolves; nothing is loaded or requested."""
+        record = _dated_v3(
+            "res-by-id", [_dated_seg("listing-001", "2026-06-14", "2026-06-17")]
+        )
+        coordinator = _published_coordinator(
+            hass, [], [_timed_listing("listing-001", timezone="America/New_York")]
+        )
+        if cached:
+            coordinator._zone_cache["America/New_York"] = ZoneInfo("America/New_York")
+        with patch.object(
+            hass, "async_add_executor_job", new_callable=AsyncMock
+        ) as executor:
+            resolved = coordinator.resolve_record_timing(record)
+
+        executor.assert_not_called()
+        assert not cast(AsyncMock, coordinator.api_client).mock_calls
+        segment = resolved.stay[0]
+        if cached:
+            assert segment.check_out == datetime(2026, 6, 17, 15, 0, tzinfo=UTC)
+        else:
+            assert segment.check_out is None
+            assert segment.check_out_local == "2026-06-17"
+            assert "America/New_York" not in coordinator._zone_cache
