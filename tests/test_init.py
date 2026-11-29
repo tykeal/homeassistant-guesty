@@ -5330,7 +5330,7 @@ class TestUpgradeVerification:
             "res-unknown": REFUSAL_REVALIDATING,
         }
 
-    async def test_step_2_accepted_refresh_saves_minor_two(
+    async def test_step_2_accepted_refresh_saves_minor_three(
         self, hass: HomeAssistant, hass_storage: dict[str, Any]
     ) -> None:
         """One accepted refresh restores the normal guards."""
@@ -5344,7 +5344,7 @@ class TestUpgradeVerification:
             guard_reservation_write(entry_data, "res-unknown", SERVICE_ADD_NOTE)
         saved = hass_storage[storage_key(entry.entry_id)]
         evidence = hass_storage[conflict_evidence_storage_key(entry.entry_id)]
-        assert saved["minor_version"] == 2
+        assert saved["minor_version"] == 3
         assert saved["data"]["revalidation_pending"] is False
         assert (
             saved["data"]["conflict_evidence_generation"]

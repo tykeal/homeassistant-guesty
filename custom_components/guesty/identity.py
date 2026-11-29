@@ -56,7 +56,7 @@ _LOGGER = logging.getLogger(__name__)
 STORAGE_VERSION: Final[int] = 1
 
 # Minor version 2 marks a payload revalidated by feature 013 (R9).
-IDENTITY_STORAGE_MINOR_VERSION: Final[int] = 2
+IDENTITY_STORAGE_MINOR_VERSION: Final[int] = 3
 
 # Schema version of the persisted conflict-only evidence (R7).
 CONFLICT_EVIDENCE_STORAGE_VERSION: Final[int] = 1
@@ -155,6 +155,11 @@ REFUSAL_NO_CODE: Final[str] = (
     "Reservation '{reservation_id}' has no known confirmation code, "
     "so its identity cannot be cross-checked and the write is "
     "refused."
+)
+REFUSAL_UPGRADE_WATERMARK: Final[str] = (
+    "Reservation '{reservation_id}' may predate identity evidence that "
+    "an earlier Guesty integration release discarded, so its identity "
+    "cannot be cross-checked and the write is refused."
 )
 
 
@@ -277,12 +282,16 @@ class CandidateHint:
         check_in: Verified UTC check-in instant, or None.
         check_out: Verified UTC check-out instant, or None.
         observed_at: UTC time of the qualifying source observation.
+        check_out_floor: For unknown timing only, a ``YYYY-MM-DD`` date
+            the stay is proven to check out after (the latest local
+            check-out date minus one day), or None.
     """
 
     timing_status: str = "unknown"
     check_in: str | None = None
     check_out: str | None = None
     observed_at: str = OLDEST_OBSERVATION
+    check_out_floor: str | None = None
 
     def __post_init__(self) -> None:
         """Normalize observation time and reject incomplete intervals."""
@@ -292,7 +301,10 @@ class CandidateHint:
             object.__setattr__(self, "timing_status", "unknown")
             object.__setattr__(self, "check_in", None)
             object.__setattr__(self, "check_out", None)
+            if not _canonical_date(self.check_out_floor):
+                object.__setattr__(self, "check_out_floor", None)
             return
+        object.__setattr__(self, "check_out_floor", None)
         start = _aware_instant(self.check_in)
         end = _aware_instant(self.check_out)
         if start is None or end is None or start >= end:
@@ -314,6 +326,7 @@ class CandidateHint:
             "check_in": self.check_in,
             "check_out": self.check_out,
             "observed_at": self.observed_at,
+            "check_out_floor": self.check_out_floor,
         }
 
     @classmethod
@@ -336,7 +349,11 @@ class CandidateHint:
         if observed_at is None:
             observed_at = _utc_iso(baseline_updated) or OLDEST_OBSERVATION
         if data.get("timing_status") != "known":
-            return cls(observed_at=observed_at)
+            floor = data.get("check_out_floor")
+            return cls(
+                observed_at=observed_at,
+                check_out_floor=floor if isinstance(floor, str) else None,
+            )
         check_in = data.get("check_in")
         check_out = data.get("check_out")
         return cls(
@@ -467,6 +484,11 @@ class IdentityBaseline:
             its first fully stored accepted refresh (R9).
         conflict_evidence_generation: The conflict-only evidence
             generation this baseline was saved with (R7 decision 8).
+        upgrade_watermark: UTC ISO instant set once when a payload
+            from an earlier release that ran the bootstrap sweep is
+            migrated, or None. Writes to stays that cannot be proven
+            to check out after it are refused, because that release
+            may have discarded their bootstrap evidence.
     """
 
     path: str
@@ -481,6 +503,7 @@ class IdentityBaseline:
     candidates: dict[str, CandidateHint] = field(default_factory=dict)
     revalidation_pending: bool = False
     conflict_evidence_generation: int = 0
+    upgrade_watermark: str | None = None
 
     @property
     def is_usable(self) -> bool:
@@ -701,6 +724,7 @@ class IdentityBaseline:
             },
             "revalidation_pending": self.revalidation_pending,
             "conflict_evidence_generation": self.conflict_evidence_generation,
+            "upgrade_watermark": self.upgrade_watermark,
         }
 
     @classmethod
@@ -713,6 +737,10 @@ class IdentityBaseline:
         trusts no stored stay interval, so every known hint is
         downgraded to unknown timing.
 
+        Unlike other optional fields, a stored upgrade watermark that
+        is not an offset-aware ISO instant is never silently dropped:
+        losing it would lift its write refusals.
+
         Args:
             data: The stored mapping.
 
@@ -721,9 +749,15 @@ class IdentityBaseline:
 
         Raises:
             ValueError: When the evidence generation is unreadable or
-                the path or continuity is not a known value, so the
-                caller loads no baseline at all.
+                the path or continuity is not a known value, or the
+                upgrade watermark is unreadable, so the caller loads
+                no baseline at all.
         """
+        watermark = data.get("upgrade_watermark")
+        if watermark is not None:
+            watermark = _utc_iso(watermark)
+            if watermark is None:
+                raise ValueError("upgrade_watermark")
         generation = data.get("conflict_evidence_generation", 0)
         if not _non_negative_int(generation):
             raise ValueError("conflict_evidence_generation")
@@ -750,7 +784,10 @@ class IdentityBaseline:
                 continue
             hint = CandidateHint.from_dict(raw, baseline_updated=updated)
             if pending and hint.timing_status == "known":
-                hint = CandidateHint(observed_at=hint.observed_at)
+                hint = CandidateHint(
+                    observed_at=hint.observed_at,
+                    check_out_floor=hint.check_out_floor,
+                )
             candidates[reservation_id] = hint
         return cls(
             path=path,
@@ -767,6 +804,7 @@ class IdentityBaseline:
             candidates=candidates,
             revalidation_pending=pending,
             conflict_evidence_generation=generation,
+            upgrade_watermark=watermark,
         )
 
 
@@ -890,7 +928,15 @@ class _ReportingStore(Store[dict[str, Any]]):
 
 
 class _IdentityStore(_ReportingStore):
-    """The identity ``Store``, migrating minor version 1 to 2 (R9)."""
+    """The identity ``Store``, migrating minor versions 1 and 2 to 3.
+
+    Attributes:
+        migrated_watermark: Whether the last load set an upgrade
+            watermark, so the guard must confirm it with a checked
+            save.
+    """
+
+    migrated_watermark: bool = False
 
     async def _async_migrate_func(  # type: ignore[override]
         self,
@@ -898,12 +944,20 @@ class _IdentityStore(_ReportingStore):
         old_minor_version: int,
         old_data: Any,
     ) -> Any:
-        """Mark a pre-013 payload for revalidation.
+        """Mark a pre-013 payload for revalidation and set a watermark.
 
         The payload keeps every field, so a rollback to a release
-        that only knows minor version 1 still loads it. The flag
-        makes the load downgrade every known stay interval and keeps
-        writes refused until an accepted refresh revalidates it.
+        that only knows minor version 1 or 2 still loads it. The
+        revalidation flag (minor 1 only, R9) makes the load downgrade
+        every known stay interval and keeps writes refused until an
+        accepted refresh revalidates it.
+
+        A payload whose ``bootstrap_codes`` is not null comes from a
+        release that ran the bootstrap sweep and then retired its
+        pairs by age, so evidence may already be gone. It gets an
+        upgrade watermark two days ahead, past every check-out that
+        release could have retired (research R4, R5). Any other
+        payload carries no watermark.
 
         Args:
             old_major_version: The stored major version.
@@ -918,12 +972,21 @@ class _IdentityStore(_ReportingStore):
             NotImplementedError: For any other version, so Home
                 Assistant keeps a newer minor payload as is.
         """
-        if old_major_version == STORAGE_VERSION and old_minor_version == 1:
-            if not isinstance(old_data, dict):
-                # Left for ``async_load`` to treat as no baseline.
-                return old_data
-            return {**old_data, "revalidation_pending": True}
-        raise NotImplementedError
+        if old_major_version != STORAGE_VERSION or old_minor_version not in (1, 2):
+            raise NotImplementedError
+        if not isinstance(old_data, dict):
+            # Left for ``async_load`` to treat as no baseline.
+            return old_data
+        data = dict(old_data)
+        if old_minor_version == 1:
+            data["revalidation_pending"] = True
+        if data.get("bootstrap_codes") is not None:
+            watermark = datetime.now(UTC) + timedelta(days=2)
+            data["upgrade_watermark"] = watermark.isoformat()
+            self.migrated_watermark = True
+        else:
+            data.pop("upgrade_watermark", None)
+        return data
 
 
 def _default_past_days() -> int:
@@ -933,6 +996,15 @@ def _default_past_days() -> int:
         ``DEFAULT_PAST_DAYS``.
     """
     return DEFAULT_PAST_DAYS
+
+
+def _default_reservations_path() -> str:
+    """Supply the default reservations path.
+
+    Returns:
+        ``RESERVATIONS_API_V3``.
+    """
+    return RESERVATIONS_API_V3
 
 
 def _never() -> bool:
@@ -1396,13 +1468,20 @@ class ConflictOnlyEvidence:
         returned: Collection[str],
         past_days: int,
         now: datetime,
+        path: str = RESERVATIONS_API_V3,
     ) -> bool:
         """Retire pairs no longer needed (research R7 decision 5).
 
-        Every pair of an identifier now fully verified or confirmed
-        absent goes. A dated pair the source did not return goes once
-        its bound falls a day before the oldest local date the window
-        could still cover.
+        Every pair of an identifier confirmed absent goes. Every pair
+        of an identifier a v3-path refresh fully verified goes too; a
+        legacy-path refresh supersedes nothing, because the v3 search
+        never saw that record (feature 015 FR-001a). A dated pair the
+        source did not return goes once its bound falls a day before
+        the oldest local date the window could still cover, but only
+        when the v3 search recorded it and the legacy fallback never
+        served it: a larger window can bring the search back to it,
+        while no window can bring back a pair only the sweep, the
+        legacy path or the fallback saw.
 
         Args:
             superseded: Identifiers this refresh fully verified.
@@ -1410,11 +1489,14 @@ class ConflictOnlyEvidence:
             returned: Every identifier this refresh returned.
             past_days: The configured past-day window.
             now: The refresh time.
+            path: Reservation path of the refresh.
 
         Returns:
             True when anything was retired.
         """
-        gone = frozenset(superseded) | frozenset(absent)
+        gone = frozenset(absent)
+        if path == RESERVATIONS_API_V3:
+            gone |= frozenset(superseded)
         seen = frozenset(returned)
         horizon = (
             (now.astimezone(UTC) - timedelta(days=past_days)).date() - timedelta(days=1)
@@ -1425,6 +1507,8 @@ class ConflictOnlyEvidence:
             if pair[1] in gone
             or (
                 entry.check_out_bound is not None
+                and RESERVATIONS_API_V3 in entry.paths
+                and not entry.fallback
                 and pair[1] not in seen
                 and entry.check_out_bound < horizon
             )
@@ -1655,6 +1739,7 @@ class ReservationIdentityGuard:
         entry_id: str,
         *,
         past_days: Callable[[], int] = _default_past_days,
+        reservations_path: Callable[[], str] = _default_reservations_path,
     ) -> None:
         """Initialize the guard for one config entry.
 
@@ -1663,6 +1748,8 @@ class ReservationIdentityGuard:
             entry_id: The config entry identifier.
             past_days: Supplier of the configured past-day window,
                 read live so an options change is honored at once.
+            reservations_path: Supplier of the configured reservations
+                path, read live by the upgrade-watermark refusal.
         """
         self._store = _IdentityStore(
             hass,
@@ -1674,6 +1761,7 @@ class ReservationIdentityGuard:
         self._loaded = False
         self._ambiguous = False
         self._unstored = False
+        self._reservations_path = reservations_path
         self._evidence = ConflictOnlyEvidence(
             hass,
             entry_id,
@@ -1717,6 +1805,17 @@ class ReservationIdentityGuard:
         return self._baseline
 
     @property
+    def upgrade_watermark(self) -> datetime | None:
+        """Return the loaded baseline's upgrade watermark.
+
+        Returns:
+            The UTC instant, or None when there is none.
+        """
+        if self._baseline is None:
+            return None
+        return _aware_instant(self._baseline.upgrade_watermark)
+
+    @property
     def last_refresh_ambiguous(self) -> bool:
         """Report whether the last refresh aborted as ambiguous.
 
@@ -1734,7 +1833,13 @@ class ReservationIdentityGuard:
         generation the baseline was saved with; when a payload is
         present but unreadable that generation is unknown, so the
         evidence loads compromised.
+
+        A watermark the migration just set is confirmed with a checked
+        save; until it is known to be stored, writes are refused as
+        unstored, because a restart could otherwise derive a later
+        one and move the boundary.
         """
+        self._store.migrated_watermark = False
         raw = await self._store.async_load()
         self._baseline = None
         if raw:
@@ -1742,6 +1847,23 @@ class ReservationIdentityGuard:
                 self._baseline = IdentityBaseline.from_dict(raw)
             except AttributeError, TypeError, ValueError:
                 self._baseline = None
+        if self._store.migrated_watermark and self._baseline is not None:
+            try:
+                await self._store.async_save_checked(self._baseline.to_dict())
+            except OSError as exc:
+                self._unstored = True
+                if isinstance(exc, _DeferredWrite):
+                    _LOGGER.debug(
+                        "Reservation identity upgrade watermark save "
+                        "deferred to Home Assistant's final write"
+                    )
+                else:
+                    _LOGGER.warning(
+                        "Could not persist the reservation identity "
+                        "upgrade watermark (%s); writes stay refused "
+                        "until it is stored",
+                        type(exc).__name__,
+                    )
         expected: int | None = 0
         if self._baseline is not None:
             expected = self._baseline.conflict_evidence_generation
@@ -1966,12 +2088,7 @@ class ReservationIdentityGuard:
             previous and previous.divergent,
         )
         continuity = _next_continuity(previous, path, comparison, divergent)
-        bootstrap_codes = _retired_bootstrap(
-            previous,
-            observed,
-            check_outs,
-            past_days,
-        )
+        bootstrap_codes = _discharged_bootstrap(previous, observed, path)
         if frozen:
             held = previous.continuity if previous else CONTINUITY_UNCONFIRMED
             if continuity == CONTINUITY_VERIFIED and held != CONTINUITY_VERIFIED:
@@ -1993,6 +2110,7 @@ class ReservationIdentityGuard:
             revalidation_pending=bool(previous and previous.revalidation_pending)
             and not (evidence_stored and not frozen),
             conflict_evidence_generation=evidence.generation,
+            upgrade_watermark=previous.upgrade_watermark if previous else None,
         )
         try:
             await self.async_store(baseline)
@@ -2027,6 +2145,7 @@ class ReservationIdentityGuard:
             ),
             past_days=past_days,
             now=now,
+            path=path,
         ):
             await evidence.async_save()
         return True
@@ -2204,6 +2323,13 @@ class ReservationIdentityGuard:
         evidence is not ready no write proceeds and no recovery
         refresh is attempted (C15, C16).
 
+        The upgrade-watermark refusal comes last. When an earlier
+        release may have discarded bootstrap evidence and the v3 path
+        is configured or produced the baseline, a target whose stored
+        stay is not proven to check out after the watermark is
+        refused. It is not a missing-code refusal, so no recovery
+        refresh or by-ID read follows it.
+
         Args:
             reservation_id: The reservation a write would target.
 
@@ -2237,6 +2363,16 @@ class ReservationIdentityGuard:
                 REFUSAL_NO_CODE.format(reservation_id=reservation_id),
                 missing_current_code=True,
             )
+        watermark = self.upgrade_watermark
+        if watermark is not None and RESERVATIONS_API_V3 in (
+            self._reservations_path(),
+            baseline.path,
+        ):
+            bound = hint_check_out_lower_bound(baseline.candidates.get(reservation_id))
+            if bound is None or bound <= watermark:
+                return IdentityWriteRefusal(
+                    REFUSAL_UPGRADE_WATERMARK.format(reservation_id=reservation_id)
+                )
         return None
 
     def check_identity_conflict(
@@ -2282,29 +2418,33 @@ class ReservationIdentityGuard:
         return "none"
 
 
-def _retired_bootstrap(
+def _discharged_bootstrap(
     previous: IdentityBaseline | None,
     observed: Mapping[str, str],
-    check_outs: Mapping[str, str],
-    past_days: int,
+    path: str,
 ) -> dict[str, str] | None:
-    """Retire bootstrap evidence one entry at a time (T074).
+    """Discharge bootstrap evidence one entry at a time (T074, FR-001).
 
     A successful refresh replaces ``codes`` but never replaces this
     map wholesale, because a disjoint refresh would then discard the
     only cross-path evidence there is. Instead each entry is
     discharged on its own terms:
 
-    * a code this refresh covered without conflict has done its job
-      and is removed — the comparison that read it ran before this
-      call, so its match is already counted;
+    * a code a v3-path refresh's own search covered without conflict
+      has done its job and is removed — the comparison that read it
+      ran before this call, so its match is already counted;
     * a code this refresh never mentioned is retained, so a partial
       overlap cannot discharge what it did not cover, and reaching
       ``verified`` does not clear the remainder;
-    * a retained code is retired unchecked only under the safe
-      policy that its reservation checked out more than ``past_days``
-      ago and so can never appear in a future window, which also
-      keeps the map bounded.
+    * a code only a legacy-path refresh or the legacy fallback saw is
+      retained, because that is the legacy resource agreeing with
+      itself and says nothing about the v3 search.
+
+    Nothing is retired by age. A larger ``past_days`` can bring any
+    swept reservation back into the window, and the sweep is never
+    repeated, so a retired pair could never be restored (feature 015,
+    #327). The map never grows after the sweep, so it stays within
+    ``MAX_BASELINE_CODES``.
 
     A conflicting code is kept. It cannot normally reach here — a
     bootstrap conflict aborts the refresh — but keeping it means the
@@ -2313,9 +2453,9 @@ def _retired_bootstrap(
 
     Args:
         previous: The baseline this refresh replaces, if any.
-        observed: This refresh's code to identifier mapping.
-        check_outs: ISO check-out per reservation identifier.
-        past_days: The configured past-day window.
+        observed: This refresh's code to identifier mapping, without
+            codes observed only through the legacy fallback.
+        path: Reservation path that produced this refresh.
 
     Returns:
         The surviving bootstrap evidence, or None when the sweep
@@ -2323,18 +2463,13 @@ def _retired_bootstrap(
     """
     if previous is None or previous.bootstrap_codes is None:
         return None
-    horizon = datetime.now(UTC) - timedelta(days=past_days)
-    retained: dict[str, str] = {}
-    for code, known_id in previous.bootstrap_codes.items():
-        observed_id = observed.get(code)
-        if observed_id == known_id:
-            continue
-        if observed_id is None:
-            checked_out = check_outs.get(known_id)
-            if checked_out is not None and _instant(checked_out) < horizon:
-                continue
-        retained[code] = known_id
-    return retained
+    if path != RESERVATIONS_API_V3:
+        return dict(previous.bootstrap_codes)
+    return {
+        code: known_id
+        for code, known_id in previous.bootstrap_codes.items()
+        if observed.get(code) != known_id
+    }
 
 
 def _next_continuity(
@@ -2483,7 +2618,10 @@ def _retrieved_hints(
             continue
         interval = _verified_candidate_interval(reservation)
         if interval is None:
-            hints[reservation.id] = CandidateHint(observed_at=observed_at)
+            hints[reservation.id] = CandidateHint(
+                observed_at=observed_at,
+                check_out_floor=_check_out_floor(reservation),
+            )
         else:
             hints[reservation.id] = CandidateHint(
                 timing_status="known",
@@ -2492,6 +2630,86 @@ def _retrieved_hints(
                 observed_at=observed_at,
             )
     return hints
+
+
+def _check_out_floor(reservation: GuestyReservation) -> str | None:
+    """Return a date the stay is proven to check out after.
+
+    The latest canonical local check-out date of the reservation or
+    any of its segments, minus one day, is earlier in UTC than that
+    check-out whatever the listing's zone (offsets stay within a day).
+    Unparsable dates are ignored.
+
+    Args:
+        reservation: Current source record.
+
+    Returns:
+        The ``YYYY-MM-DD`` floor, or None when no date is usable.
+    """
+    candidates = [
+        reservation.check_out_local,
+        *(segment.check_out_local for segment in reservation.stay),
+    ]
+    dates = [
+        date.fromisoformat(value)
+        for value in candidates
+        if isinstance(value, str) and _canonical_date(value)
+    ]
+    if not dates:
+        return None
+    try:
+        return (max(dates) - timedelta(days=1)).isoformat()
+    except OverflowError:
+        return None
+
+
+def _floor_instant(floor: str | None) -> datetime | None:
+    """Return a canonical floor date at 00:00 UTC.
+
+    Args:
+        floor: The ``YYYY-MM-DD`` floor, or None.
+
+    Returns:
+        The instant, or None when there is no canonical floor.
+    """
+    if not isinstance(floor, str) or not _canonical_date(floor):
+        return None
+    return datetime.combine(date.fromisoformat(floor), datetime.min.time(), UTC)
+
+
+def hint_check_out_lower_bound(hint: CandidateHint | None) -> datetime | None:
+    """Return the instant a stored stay is proven to check out at or after.
+
+    Args:
+        hint: The stored candidate hint, or None.
+
+    Returns:
+        The known check-out instant, the floor at 00:00 UTC for
+        unknown timing, or None when nothing is proven.
+    """
+    if hint is None:
+        return None
+    if hint.timing_status == "known":
+        return _aware_instant(hint.check_out)
+    return _floor_instant(hint.check_out_floor)
+
+
+def reservation_check_out_lower_bound(
+    reservation: GuestyReservation,
+) -> datetime | None:
+    """Return the instant a record is proven to check out at or after.
+
+    Args:
+        reservation: A source record, with timing resolved if known.
+
+    Returns:
+        The verified interval's end, else the date floor at 00:00
+        UTC, else None.
+    """
+    interval = _verified_candidate_interval(reservation)
+    if interval is not None:
+        return interval[1]
+    return _floor_instant(_check_out_floor(reservation))
 
 
 def _verified_candidate_interval(

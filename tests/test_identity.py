@@ -11,7 +11,7 @@ in practice — to the wrong booking.
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -19,6 +19,7 @@ from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 import httpx
 import pytest
+from freezegun.api import FrozenDateTimeFactory
 from homeassistant.core import CoreState, HomeAssistant
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
@@ -77,9 +78,11 @@ from custom_components.guesty.identity import (
     REFUSAL_EVIDENCE_REPAIR,
     REFUSAL_EVIDENCE_UNAVAILABLE,
     REFUSAL_NO_BASELINE,
+    REFUSAL_NO_CODE,
     REFUSAL_REVALIDATING,
     REFUSAL_UNCONFIRMED,
     REFUSAL_UNSTORED,
+    REFUSAL_UPGRADE_WATERMARK,
     SOURCE_BOOTSTRAP,
     SOURCE_CONFLICT_ONLY,
     STORAGE_VERSION,
@@ -97,7 +100,9 @@ from custom_components.guesty.identity import (
     _verified_candidate_interval,
     async_bootstrap_identity,
     conflict_evidence_storage_key,
+    hint_check_out_lower_bound,
     observe_codes,
+    reservation_check_out_lower_bound,
     storage_key,
 )
 from tests.conftest import make_fetch_result, make_listing_dict
@@ -1938,11 +1943,16 @@ class TestBootstrapSweep:
         assert comparison.conflicts[0].known_id == "legacy-1"
         assert comparison.conflicts[0].observed_id == "v3-1"
 
-    async def test_unchecked_entry_retires_once_safely_past(
+    async def test_unchecked_entry_is_retained(
         self,
         hass: HomeAssistant,
     ) -> None:
-        """An entry that can never recur is retired without a check."""
+        """An unchecked entry long past its check-out is kept (#327).
+
+        A larger ``past_days`` can bring it back into the window and the
+        sweep is never repeated, so retiring it by age would lose the
+        only cross-path evidence for that reservation for good.
+        """
         guard = ReservationIdentityGuard(hass, "entry-retire")
         await guard.async_load()
         await guard.async_store(
@@ -1978,7 +1988,7 @@ class TestBootstrapSweep:
 
         baseline = guard.baseline
         assert baseline is not None
-        assert baseline.bootstrap_codes == {CODE_B: "recent-1"}
+        assert baseline.bootstrap_codes == {CODE_A: "old-1", CODE_B: "recent-1"}
 
     async def test_sweep_issues_one_legacy_source_call(
         self,
@@ -3746,13 +3756,13 @@ class TestConflictOnlyEvidenceStore:
 class TestIdentityStoreMigration:
     """The identity store's minor-version 2 revalidation (T017)."""
 
-    async def test_store_is_version_one_minor_two(self, hass: HomeAssistant) -> None:
+    async def test_store_is_version_one_minor_three(self, hass: HomeAssistant) -> None:
         """The identity store migrates through ``_IdentityStore``."""
         guard = ReservationIdentityGuard(hass, "entry-minor")
 
         assert isinstance(guard._store, _IdentityStore)
         assert guard._store.version == STORAGE_VERSION == 1
-        assert guard._store.minor_version == IDENTITY_STORAGE_MINOR_VERSION == 2
+        assert guard._store.minor_version == IDENTITY_STORAGE_MINOR_VERSION == 3
 
     async def test_migrate_func_sets_revalidation_pending(
         self, hass: HomeAssistant
@@ -3798,7 +3808,7 @@ class TestIdentityStoreMigration:
         assert hint.timing_status == "unknown"
         assert hint.check_out is None
         assert hint.observed_at == "2026-01-01T00:00:00+00:00"
-        assert hass_storage[storage_key("entry-upgrade-hints")]["minor_version"] == 2
+        assert hass_storage[storage_key("entry-upgrade-hints")]["minor_version"] == 3
         assert guard.write_refusal("res-1") == REFUSAL_REVALIDATING
 
     async def test_out_of_range_hint_instants_fail_closed(
@@ -4120,11 +4130,14 @@ class TestEvidenceSaveOrder:
             await _accept(
                 guard,
                 [_reservation("res-1", CODE_A), _reservation("res-2", CODE_B)],
+                path=RESERVATIONS_API_V3,
                 rejected_codes=(_pair("res-9", "CONF-9"),),
             )
+            # Only a v3-path refresh supersedes a pair (feature 015).
             await _accept(
                 guard,
                 [_reservation("res-1", CODE_A), _reservation("res-9", "CONF-9")],
+                path=RESERVATIONS_API_V3,
             )
 
         assert order == ["evidence", "identity", "evidence", "identity", "evidence"]
@@ -4570,9 +4583,13 @@ class TestEvidenceWriteRefusals:
         old_stay = {
             "res-old": (datetime.now(UTC) - timedelta(days=45)).date().isoformat()
         }
+        # A legacy baseline first, so the v3 refreshes confirm
+        # continuity; only a v3-search pair ages out (feature 015).
+        await _accept(guard, [_reservation("res-1", CODE_A)], past_days=30)
         await _accept(
             guard,
             [_reservation("res-1", CODE_A)],
+            path=RESERVATIONS_API_V3,
             past_days=30,
             rejected_codes=(_pair("res-old", CODE_B),),
             rejected_check_out_bounds=old_stay,
@@ -4586,6 +4603,7 @@ class TestEvidenceWriteRefusals:
         await _accept(
             guard,
             [_reservation("res-1", CODE_A)],
+            path=RESERVATIONS_API_V3,
             past_days=60,
             rejected_codes=(_pair("res-old", CODE_B),),
             rejected_check_out_bounds=old_stay,
@@ -4606,3 +4624,1053 @@ class TestEvidenceWriteRefusals:
             assert message
             assert "{" not in message
             assert "STUB" not in message
+
+
+# ── Feature 015: retained bootstrap evidence (T002-T004) ────────────
+
+
+async def _swept_guard(
+    hass: HomeAssistant,
+    entry_id: str,
+    *,
+    path: str = RESERVATIONS_API_V3,
+    continuity: str = CONTINUITY_VERIFIED,
+) -> ReservationIdentityGuard:
+    """Build a guard holding one swept pair whose stay ended long ago.
+
+    ``old-1`` checked out 119 days ago, far beyond the 30-day window
+    the refreshes below use, and ``cur-1`` is a current reservation.
+
+    Args:
+        hass: Home Assistant instance.
+        entry_id: The owning config entry.
+        path: The stored baseline path.
+        continuity: The stored continuity.
+
+    Returns:
+        The loaded guard.
+    """
+    guard = ReservationIdentityGuard(hass, entry_id)
+    await guard.async_load()
+    await guard.async_store(
+        IdentityBaseline(
+            path=path,
+            continuity=continuity,
+            bootstrap_attempted=True,
+            codes={"CONF-CUR": "cur-1"},
+            bootstrap_codes={CODE_A: "old-1"},
+            candidates={
+                "old-1": CandidateHint(
+                    timing_status="known",
+                    check_in=_rel(-120).isoformat(),
+                    check_out=_rel(-119).isoformat(),
+                    observed_at=_rel(-120).isoformat(),
+                ),
+            },
+        ),
+    )
+    return guard
+
+
+def _old_stay(days: int = 90) -> str:
+    """Return a local check-out date far behind a 30-day window.
+
+    Args:
+        days: Days before today.
+
+    Returns:
+        The ``YYYY-MM-DD`` date.
+    """
+    return (datetime.now(UTC) - timedelta(days=days)).date().isoformat()
+
+
+class TestBootstrapRetention:
+    """Bootstrap pairs are never retired by age (FR-001 to FR-004)."""
+
+    async def test_uncovered_pair_survives_refreshes_past_check_out(
+        self, hass: HomeAssistant
+    ) -> None:
+        """A swept pair far past its check-out survives every refresh."""
+        guard = await _swept_guard(hass, "entry-015-survive")
+        for _ in range(3):
+            await _accept(
+                guard,
+                [_reservation("cur-1", "CONF-CUR")],
+                path=RESERVATIONS_API_V3,
+            )
+
+        assert guard.baseline is not None
+        assert guard.baseline.bootstrap_codes == {CODE_A: "old-1"}
+
+    async def test_grown_window_match_discharges_pair(
+        self, hass: HomeAssistant
+    ) -> None:
+        """A grown window returning the same mapping discharges it."""
+        guard = await _swept_guard(hass, "entry-015-discharge")
+        await _accept(
+            guard, [_reservation("cur-1", "CONF-CUR")], path=RESERVATIONS_API_V3
+        )
+        returning = _reservation(
+            "old-1", CODE_A, check_in_days=-120, check_out_days=-119
+        )
+        await _accept(
+            guard,
+            [_reservation("cur-1", "CONF-CUR"), returning],
+            path=RESERVATIONS_API_V3,
+            past_days=150,
+        )
+
+        assert guard.baseline is not None
+        assert guard.baseline.bootstrap_codes == {}
+        assert guard.classify_write_refusal("old-1") is None
+
+    async def test_grown_window_disagreement_aborts(self, hass: HomeAssistant) -> None:
+        """A retained pair still catches a re-keyed reservation."""
+        guard = await _swept_guard(hass, "entry-015-disagree")
+        await _accept(
+            guard, [_reservation("cur-1", "CONF-CUR")], path=RESERVATIONS_API_V3
+        )
+
+        comparison = guard.compare(
+            [_reservation("new-9", CODE_A, check_in_days=-120, check_out_days=-119)],
+            RESERVATIONS_API_V3,
+        )
+
+        assert comparison.is_ambiguous
+        assert {c.source for c in comparison.conflicts} == {SOURCE_BOOTSTRAP}
+
+    async def test_legacy_refresh_keeps_matching_pair(
+        self, hass: HomeAssistant
+    ) -> None:
+        """The legacy resource agreeing with itself discharges nothing."""
+        guard = await _swept_guard(
+            hass,
+            "entry-015-legacy",
+            path=RESERVATIONS_API_LEGACY,
+            continuity=CONTINUITY_NOT_APPLICABLE,
+        )
+        await _accept(guard, [_reservation("old-1", CODE_A)])
+
+        assert guard.baseline is not None
+        assert guard.baseline.bootstrap_codes == {CODE_A: "old-1"}
+        later = guard.compare(
+            [_reservation("new-9", CODE_A)],
+            RESERVATIONS_API_V3,
+        )
+        assert later.is_ambiguous
+        assert SOURCE_BOOTSTRAP in {c.source for c in later.conflicts}
+
+    async def test_fallback_only_code_is_not_discharged(
+        self, hass: HomeAssistant
+    ) -> None:
+        """A code only the legacy fallback returned stays (baseline control)."""
+        guard = await _swept_guard(hass, "entry-015-fallback")
+        await _accept(
+            guard,
+            [_reservation("cur-1", "CONF-CUR"), _reservation("old-1", CODE_A)],
+            path=RESERVATIONS_API_V3,
+            fallback_ids={"old-1"},
+        )
+
+        assert guard.baseline is not None
+        assert guard.baseline.bootstrap_codes == {CODE_A: "old-1"}
+
+    async def test_frozen_evidence_holds_map(
+        self, hass: HomeAssistant, hass_storage: dict[str, Any]
+    ) -> None:
+        """Compromised evidence holds the map as stored (baseline control)."""
+        _preset(
+            hass_storage,
+            conflict_evidence_storage_key("entry-015-frozen"),
+            _evidence_payload(entries="bad"),
+        )
+        guard = await _swept_guard(hass, "entry-015-frozen")
+        assert guard.conflict_evidence.state == EVIDENCE_COMPROMISED
+        await _accept(
+            guard,
+            [_reservation("cur-1", "CONF-CUR"), _reservation("old-1", CODE_A)],
+            path=RESERVATIONS_API_V3,
+        )
+
+        assert guard.baseline is not None
+        assert guard.baseline.bootstrap_codes == {CODE_A: "old-1"}
+
+    async def test_map_never_grows_after_sweep(self, hass: HomeAssistant) -> None:
+        """No refresh adds a bootstrap pair (baseline control)."""
+        guard = await _swept_guard(hass, "entry-015-grow")
+        for path in (RESERVATIONS_API_V3, RESERVATIONS_API_LEGACY):
+            await _accept(
+                guard,
+                [_reservation("cur-1", "CONF-CUR"), _reservation("new-1", CODE_B)],
+                path=path,
+            )
+
+        assert guard.baseline is not None
+        assert guard.baseline.bootstrap_codes == {CODE_A: "old-1"}
+
+
+async def _horizon_evidence(
+    hass: HomeAssistant,
+    *,
+    path: str,
+    fallback_ids: Collection[str] = (),
+) -> ConflictOnlyEvidence:
+    """Load evidence holding one pair dated far behind the horizon.
+
+    Args:
+        hass: Home Assistant instance.
+        path: The path that recorded the pair.
+        fallback_ids: Identifiers recorded through the fallback.
+
+    Returns:
+        The evidence store.
+    """
+    evidence = _evidence(hass)
+    await evidence.async_load(0)
+    evidence.record(
+        [_pair("old", CODE_A)],
+        {"old": "2025-12-01"},
+        path,
+        _EVIDENCE_NOW,
+        fallback_ids,
+    )
+    return evidence
+
+
+async def _retire_old(
+    evidence: ConflictOnlyEvidence,
+    path: str,
+    *,
+    superseded: Collection[str] = (),
+    absent: Collection[str] = (),
+) -> None:
+    """Run one 30-day-window retirement, then make the store ready.
+
+    Args:
+        evidence: The evidence store.
+        path: The refresh path.
+        superseded: Identifiers the refresh fully verified.
+        absent: Identifiers confirmed absent.
+    """
+    evidence.retire(
+        superseded=superseded,
+        absent=absent,
+        returned=(),
+        past_days=30,
+        now=_EVIDENCE_NOW,
+        path=path,
+    )
+    await _ready_evidence(evidence)
+
+
+class TestConflictOnlyRetention:
+    """Only pairs the v3 search recorded age out (FR-001a)."""
+
+    async def test_sweep_pair_held_past_horizon(self, hass: HomeAssistant) -> None:
+        """A swept pair survives the horizon and still conflicts."""
+        guard = await _ready_guard(hass, "entry-015-sweep-pair")
+        guard.conflict_evidence.record(
+            [_pair("old", CODE_B)],
+            {"old": _old_stay()},
+            RESERVATIONS_API_LEGACY,
+            datetime.now(UTC),
+        )
+        await _accept(guard, [_reservation("res-1", CODE_A)], path=RESERVATIONS_API_V3)
+
+        assert guard.conflict_evidence.ids_for(CODE_B) == frozenset({"old"})
+        later = guard.compare([_reservation("new-9", CODE_B)], RESERVATIONS_API_V3)
+        disagreements = later.conflicts + later.cross_path_conflicts
+        assert [(c.known_id, c.observed_id, c.source) for c in disagreements] == [
+            ("old", "new-9", SOURCE_CONFLICT_ONLY)
+        ]
+
+    async def test_legacy_path_pair_held_past_horizon(
+        self, hass: HomeAssistant
+    ) -> None:
+        """A legacy-path pair is held on the legacy path."""
+        evidence = await _horizon_evidence(hass, path=RESERVATIONS_API_LEGACY)
+        await _retire_old(evidence, RESERVATIONS_API_LEGACY)
+        assert evidence.ids_for(CODE_A) == frozenset({"old"})
+
+    async def test_v3_fallback_pair_held_past_horizon(
+        self, hass: HomeAssistant
+    ) -> None:
+        """A pair the v3 path saw only through the fallback is held."""
+        evidence = await _horizon_evidence(
+            hass, path=RESERVATIONS_API_V3, fallback_ids={"old"}
+        )
+        await _retire_old(evidence, RESERVATIONS_API_V3)
+        assert evidence.ids_for(CODE_A) == frozenset({"old"})
+
+    async def test_v3_search_pair_ages_out(self, hass: HomeAssistant) -> None:
+        """A v3-search pair still ages out (baseline control)."""
+        evidence = await _horizon_evidence(hass, path=RESERVATIONS_API_V3)
+        await _retire_old(evidence, RESERVATIONS_API_V3)
+        assert evidence.ids_for(CODE_A) == frozenset()
+
+    async def test_pair_seen_by_search_and_fallback_is_held(
+        self, hass: HomeAssistant
+    ) -> None:
+        """Once the fallback served a pair, it is held for good."""
+        evidence = await _horizon_evidence(hass, path=RESERVATIONS_API_V3)
+        evidence.record(
+            [_pair("old", CODE_A)],
+            {"old": "2025-12-01"},
+            RESERVATIONS_API_V3,
+            _EVIDENCE_NOW,
+            {"old"},
+        )
+        await _retire_old(evidence, RESERVATIONS_API_V3)
+        assert evidence.ids_for(CODE_A) == frozenset({"old"})
+
+    async def test_legacy_refresh_supersedes_nothing(self, hass: HomeAssistant) -> None:
+        """A legacy-path verification never supersedes a pair."""
+        evidence = await _horizon_evidence(hass, path=RESERVATIONS_API_LEGACY)
+        await _retire_old(evidence, RESERVATIONS_API_LEGACY, superseded={"old"})
+        assert evidence.ids_for(CODE_A) == frozenset({"old"})
+
+    async def test_v3_refresh_supersedes(self, hass: HomeAssistant) -> None:
+        """A v3-path verification supersedes (baseline control)."""
+        evidence = await _horizon_evidence(hass, path=RESERVATIONS_API_LEGACY)
+        await _retire_old(evidence, RESERVATIONS_API_V3, superseded={"old"})
+        assert evidence.ids_for(CODE_A) == frozenset()
+
+    @pytest.mark.parametrize("path", [RESERVATIONS_API_LEGACY, RESERVATIONS_API_V3])
+    async def test_absence_retires_on_any_path(
+        self, hass: HomeAssistant, path: str
+    ) -> None:
+        """Confirmed absence removes a pair on any path (baseline control)."""
+        evidence = await _horizon_evidence(hass, path=RESERVATIONS_API_LEGACY)
+        await _retire_old(evidence, path, absent={"old"})
+        assert evidence.ids_for(CODE_A) == frozenset()
+
+    async def test_held_pairs_count_toward_capacity(self, hass: HomeAssistant) -> None:
+        """Held pairs occupy capacity and saturation still fails closed."""
+        evidence = _evidence(hass)
+        await evidence.async_load(0)
+        full = [
+            _pair(f"res-{i}", f"CODE-{i}") for i in range(MAX_CONFLICT_ONLY_EVIDENCE)
+        ]
+        bounds = {f"res-{i}": "2025-12-01" for i in range(MAX_CONFLICT_ONLY_EVIDENCE)}
+        evidence.record(full, bounds, RESERVATIONS_API_LEGACY, _EVIDENCE_NOW)
+        await _retire_old(evidence, RESERVATIONS_API_V3)
+
+        assert evidence.count == MAX_CONFLICT_ONLY_EVIDENCE
+        assert not evidence.record(
+            [_pair("res-new", "CODE-NEW")], {}, RESERVATIONS_API_V3, _EVIDENCE_NOW
+        )
+        assert evidence.frozen
+
+
+class TestConflictOnlyRefreshPath:
+    """Refreshes pass their path to retirement (FR-001a)."""
+
+    async def test_legacy_valid_return_keeps_sweep_pair(
+        self, hass: HomeAssistant
+    ) -> None:
+        """A legacy return of a swept pair does not discharge it."""
+        guard = await _ready_guard(hass, "entry-015-legacy-return")
+        guard.conflict_evidence.record(
+            [_pair("old", CODE_B)],
+            {"old": _old_stay()},
+            RESERVATIONS_API_LEGACY,
+            datetime.now(UTC),
+        )
+        await _accept(
+            guard, [_reservation("res-1", CODE_A), _reservation("old", CODE_B)]
+        )
+        await _accept(
+            guard,
+            [_reservation("res-1", CODE_A)],
+            path=RESERVATIONS_API_V3,
+            past_days=150,
+        )
+
+        assert guard.conflict_evidence.ids_for(CODE_B) == frozenset({"old"})
+
+    async def test_refresh_passes_path_to_retire(self, hass: HomeAssistant) -> None:
+        """A legacy refresh keeps a pair a v3 refresh would supersede."""
+        guard = await _ready_guard(hass, "entry-015-pass-path")
+        await _accept(
+            guard,
+            [_reservation("res-1", CODE_A)],
+            path=RESERVATIONS_API_V3,
+            rejected_codes=(_pair("res-9", "CONF-9"),),
+        )
+        await _accept(
+            guard, [_reservation("res-1", CODE_A), _reservation("res-9", "CONF-9")]
+        )
+
+        assert guard.conflict_evidence.ids_for("CONF-9") == frozenset({"res-9"})
+
+
+# ── Feature 015: upgrade watermark (T010-T012) ──────────────────────
+
+
+def _unknown_v3(
+    reservation_id: str,
+    check_out_local: str | None,
+    *segment_dates: str | None,
+) -> GuestyReservation:
+    """Build a v3 record whose segments carry only local dates.
+
+    Args:
+        reservation_id: The reservation identifier.
+        check_out_local: The record-level local check-out date.
+        *segment_dates: Each segment's local check-out date.
+
+    Returns:
+        A record whose timing is unknown.
+    """
+    return GuestyReservation(
+        id=reservation_id,
+        listing_id="listing-001",
+        status="confirmed",
+        check_in=None,
+        check_out=None,
+        check_out_local=check_out_local,
+        is_v3=True,
+        raw_stay_count=len(segment_dates),
+        stay=tuple(
+            GuestyStaySegment(
+                listing_id="listing-001",
+                check_in=None,
+                check_out=None,
+                check_out_local=value,
+                raw_position=position,
+            )
+            for position, value in enumerate(segment_dates)
+        ),
+    )
+
+
+class TestCheckOutFloor:
+    """Unknown-timing hints keep a provable check-out floor (R6)."""
+
+    def test_unknown_hint_keeps_floor_round_trip(self) -> None:
+        """An unknown hint's floor survives storage."""
+        hint = CandidateHint(
+            observed_at="2026-01-01T00:00:00+00:00", check_out_floor="2026-03-06"
+        )
+        restored = CandidateHint.from_dict(hint.to_dict())
+
+        assert hint.to_dict()["check_out_floor"] == "2026-03-06"
+        assert restored == hint
+
+    def test_known_hint_clears_floor(self) -> None:
+        """A known interval needs no floor and stores none."""
+        hint = CandidateHint(
+            timing_status="known",
+            check_in="2026-03-01T00:00:00+00:00",
+            check_out="2026-03-04T00:00:00+00:00",
+            check_out_floor="2026-03-03",
+        )
+        assert hint.check_out_floor is None
+        assert (
+            CandidateHint.from_dict(
+                {**hint.to_dict(), "check_out_floor": "2026-03-03"}
+            ).check_out_floor
+            is None
+        )
+
+    @pytest.mark.parametrize("floor", ["2026-3-6", "not-a-date", "", 7, None])
+    def test_non_canonical_floor_is_dropped(self, floor: object) -> None:
+        """Only a canonical date is kept."""
+        hint = CandidateHint.from_dict(
+            {"timing_status": "unknown", "check_out_floor": floor}
+        )
+        assert hint.check_out_floor is None
+
+    def test_retrieved_hints_floor_is_latest_local_date_minus_one(self) -> None:
+        """The latest usable local check-out date, less a day, is kept."""
+        full = _unknown_v3("res-full", "2026-03-05", "2026-03-04", "2026-03-07", "bad")
+        partial = _unknown_v3("res-partial", None, "2026-04-02")
+
+        hints = _retrieved_hints([full, partial])
+
+        assert hints["res-full"].check_out_floor == "2026-03-06"
+        assert hints["res-partial"].check_out_floor == "2026-04-01"
+
+    def test_no_local_date_no_floor(self) -> None:
+        """A record with no usable local date gets no floor."""
+        hints = _retrieved_hints([_unknown_v3("res-none", None, "2026/03/05", None)])
+        assert hints["res-none"].timing_status == "unknown"
+        assert hints["res-none"].check_out_floor is None
+
+    def test_revalidation_downgrade_keeps_floor(self) -> None:
+        """An unknown hint with a floor survives a pending load."""
+        baseline = IdentityBaseline.from_dict(
+            {
+                "path": RESERVATIONS_API_V3,
+                "revalidation_pending": True,
+                "candidates": {
+                    "res-1": {
+                        "timing_status": "unknown",
+                        "observed_at": "2026-01-01T00:00:00+00:00",
+                        "check_out_floor": "2026-03-06",
+                    },
+                },
+            }
+        )
+        assert baseline.candidates["res-1"].check_out_floor == "2026-03-06"
+
+    def test_lower_bound_helpers(self) -> None:
+        """Known, floor and unproven bounds are told apart."""
+        known = CandidateHint(
+            timing_status="known",
+            check_in="2026-03-01T00:00:00+00:00",
+            check_out="2026-03-04T10:00:00-05:00",
+        )
+        floored = CandidateHint(check_out_floor="2026-03-06")
+        midnight = datetime(2026, 3, 6, tzinfo=UTC)
+
+        assert hint_check_out_lower_bound(known) == datetime(2026, 3, 4, 15, tzinfo=UTC)
+        assert hint_check_out_lower_bound(floored) == midnight
+        assert hint_check_out_lower_bound(CandidateHint()) is None
+        assert hint_check_out_lower_bound(None) is None
+
+        verified = _reservation("res-1", CODE_A)
+        assert verified.check_out is not None
+        assert reservation_check_out_lower_bound(verified) == verified.check_out
+        dated = _unknown_v3("res-2", "2026-03-07", "2026-03-07")
+        assert reservation_check_out_lower_bound(dated) == midnight
+        assert reservation_check_out_lower_bound(_unknown_v3("res-3", None)) is None
+
+
+_WATERMARK = datetime(2030, 1, 10, tzinfo=UTC)
+_MIGRATE_NOW = "2026-06-01 12:00:00+00:00"
+
+
+def _watermark_payload(
+    *,
+    path: str = RESERVATIONS_API_V3,
+    continuity: str = CONTINUITY_VERIFIED,
+    watermark: datetime | None = _WATERMARK,
+    codes: dict[str, str] | None = None,
+    hints: dict[str, dict[str, Any]] | None = None,
+    bootstrap_codes: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Build a stored identity payload for the watermark tests.
+
+    Args:
+        path: The baseline path.
+        continuity: The baseline continuity.
+        watermark: The stored watermark.
+        codes: Current codes; ``CODE_A`` for ``res-1`` when None.
+        hints: Stored candidate hints by identifier.
+        bootstrap_codes: The stored bootstrap map.
+
+    Returns:
+        The payload.
+    """
+    return {
+        "path": path,
+        "continuity": continuity,
+        "bootstrap_attempted": True,
+        "codes": {CODE_A: "res-1"} if codes is None else codes,
+        "bootstrap_codes": bootstrap_codes,
+        "candidates": hints or {},
+        "upgrade_watermark": None if watermark is None else watermark.isoformat(),
+    }
+
+
+def _known_hint(check_out: datetime) -> dict[str, Any]:
+    """Build a stored known hint ending at ``check_out``.
+
+    Args:
+        check_out: The check-out instant.
+
+    Returns:
+        The stored hint.
+    """
+    return {
+        "timing_status": "known",
+        "check_in": (check_out - timedelta(days=2)).isoformat(),
+        "check_out": check_out.isoformat(),
+        "observed_at": "2026-01-01T00:00:00+00:00",
+    }
+
+
+async def _watermark_guard(
+    hass: HomeAssistant,
+    hass_storage: dict[str, Any],
+    entry_id: str,
+    *,
+    configured: str | None = RESERVATIONS_API_V3,
+    minor_version: int = 3,
+    ready: bool = True,
+    **payload: Any,
+) -> ReservationIdentityGuard:
+    """Load a guard from a preset identity payload.
+
+    Args:
+        hass: Home Assistant instance.
+        hass_storage: The storage fixture.
+        entry_id: The owning config entry.
+        configured: The configured reservations path, or None to
+            build the guard without a path supplier.
+        minor_version: The stored minor version.
+        ready: Make the evidence ready as a refresh would, unless the
+            test preset its own evidence.
+        **payload: ``_watermark_payload`` arguments.
+
+    Returns:
+        The loaded guard.
+    """
+    _preset(
+        hass_storage,
+        storage_key(entry_id),
+        _watermark_payload(**payload),
+        minor_version=minor_version,
+    )
+    preset_evidence = conflict_evidence_storage_key(entry_id) in hass_storage
+    if configured is None:
+        guard = ReservationIdentityGuard(hass, entry_id)
+    else:
+        path = configured
+        guard = ReservationIdentityGuard(hass, entry_id, reservations_path=lambda: path)
+    await guard.async_load()
+    if ready and not preset_evidence:
+        await _ready_evidence(guard.conflict_evidence)
+    return guard
+
+
+class TestUpgradeWatermarkMigration:
+    """Minor 1 and 2 payloads that swept get a watermark (FR-005, FR-006)."""
+
+    @pytest.mark.parametrize("minor", [1, 2])
+    @pytest.mark.parametrize("swept", [{CODE_B: "old-1"}, {}])
+    async def test_minor_payload_with_bootstrap_map_gets_watermark(
+        self,
+        hass: HomeAssistant,
+        hass_storage: dict[str, Any],
+        freezer: FrozenDateTimeFactory,
+        minor: int,
+        swept: dict[str, str],
+    ) -> None:
+        """The watermark is the first load plus two days, in UTC."""
+        freezer.move_to(_MIGRATE_NOW)
+        guard = await _watermark_guard(
+            hass,
+            hass_storage,
+            f"entry-wm-{minor}-{len(swept)}",
+            minor_version=minor,
+            watermark=None,
+            bootstrap_codes=swept,
+        )
+
+        expected = datetime(2026, 6, 3, 12, tzinfo=UTC)
+        assert guard.baseline is not None
+        assert guard.baseline.upgrade_watermark == expected.isoformat()
+        assert guard.upgrade_watermark == expected
+        assert guard.baseline.revalidation_pending is (minor == 1)
+
+    @pytest.mark.parametrize("stored", ["null", "missing", "stale"])
+    async def test_payload_without_bootstrap_map_has_none(
+        self,
+        hass: HomeAssistant,
+        hass_storage: dict[str, Any],
+        stored: str,
+    ) -> None:
+        """A payload that never swept gets no watermark."""
+        key = storage_key("entry-wm-none")
+        payload = _watermark_payload(
+            watermark=_WATERMARK if stored == "stale" else None
+        )
+        if stored == "missing":
+            del payload["bootstrap_codes"]
+        _preset(hass_storage, key, payload, minor_version=2)
+        guard = ReservationIdentityGuard(hass, "entry-wm-none")
+        await guard.async_load()
+
+        assert guard.baseline is not None
+        assert guard.upgrade_watermark is None
+        assert hass_storage[key]["data"].get("upgrade_watermark") is None
+
+    async def test_storage_rewritten_as_minor_three(
+        self,
+        hass: HomeAssistant,
+        hass_storage: dict[str, Any],
+        freezer: FrozenDateTimeFactory,
+    ) -> None:
+        """The migrated watermark is stored as minor 3."""
+        freezer.move_to(_MIGRATE_NOW)
+        guard = await _watermark_guard(
+            hass,
+            hass_storage,
+            "entry-wm-rewrite",
+            minor_version=2,
+            watermark=None,
+            bootstrap_codes={CODE_B: "old-1"},
+        )
+
+        stored = hass_storage[storage_key("entry-wm-rewrite")]
+        assert stored["minor_version"] == 3
+        assert stored["data"]["upgrade_watermark"] == "2026-06-03T12:00:00+00:00"
+        assert guard.write_refusal("res-1") == REFUSAL_UPGRADE_WATERMARK.format(
+            reservation_id="res-1"
+        )
+
+    async def test_restart_keeps_same_watermark(
+        self,
+        hass: HomeAssistant,
+        hass_storage: dict[str, Any],
+        freezer: FrozenDateTimeFactory,
+    ) -> None:
+        """A restart days later loads the same watermark and refusals."""
+        freezer.move_to(_MIGRATE_NOW)
+        hints = {
+            "res-1": _known_hint(datetime(2026, 6, 3, 11, tzinfo=UTC)),
+            "res-2": _known_hint(datetime(2026, 6, 3, 13, tzinfo=UTC)),
+        }
+        codes = {CODE_A: "res-1", CODE_B: "res-2"}
+        first = await _watermark_guard(
+            hass,
+            hass_storage,
+            "entry-wm-restart",
+            ready=False,
+            minor_version=2,
+            watermark=None,
+            codes=codes,
+            hints=hints,
+            bootstrap_codes={"CONF-OLD": "old-1"},
+        )
+        freezer.tick(timedelta(days=5))
+        second = ReservationIdentityGuard(hass, "entry-wm-restart")
+        await second.async_load()
+        await _ready_evidence(second.conflict_evidence)
+
+        assert second.upgrade_watermark == first.upgrade_watermark
+        assert second.upgrade_watermark == datetime(2026, 6, 3, 12, tzinfo=UTC)
+        assert second.write_refusal("res-1") == REFUSAL_UPGRADE_WATERMARK.format(
+            reservation_id="res-1"
+        )
+        assert second.write_refusal("res-2") is None
+
+    async def test_downgraded_payload_rederives_later_watermark(
+        self,
+        hass: HomeAssistant,
+        hass_storage: dict[str, Any],
+        freezer: FrozenDateTimeFactory,
+    ) -> None:
+        """A rolled-back release's minor 2 payload is migrated afresh."""
+        freezer.move_to(_MIGRATE_NOW)
+        guard = await _watermark_guard(
+            hass,
+            hass_storage,
+            "entry-wm-downgraded",
+            minor_version=2,
+            watermark=datetime(2026, 1, 1, tzinfo=UTC),
+            bootstrap_codes={CODE_B: "old-1"},
+        )
+        assert guard.upgrade_watermark == datetime(2026, 6, 3, 12, tzinfo=UTC)
+
+    async def test_minor_three_payload_never_gains_one(
+        self, hass: HomeAssistant, hass_storage: dict[str, Any]
+    ) -> None:
+        """A payload this release swept is not given a watermark."""
+        guard = await _watermark_guard(
+            hass,
+            hass_storage,
+            "entry-wm-minor-3",
+            watermark=None,
+            bootstrap_codes={CODE_B: "old-1"},
+        )
+        assert guard.upgrade_watermark is None
+        assert guard.write_refusal("res-1") is None
+
+    async def test_non_mapping_payload_loads_no_baseline(
+        self, hass: HomeAssistant, hass_storage: dict[str, Any]
+    ) -> None:
+        """A non-mapping payload stays unreadable (baseline control)."""
+        _preset(hass_storage, storage_key("entry-wm-list"), ["x"], minor_version=2)
+        guard = ReservationIdentityGuard(hass, "entry-wm-list")
+        await guard.async_load()
+
+        assert guard.baseline is None
+        assert guard.write_refusal("res-1") == REFUSAL_NO_BASELINE
+
+    @pytest.mark.parametrize(
+        "watermark", ["garbage", "2030-01-10T00:00:00", 7, "2030-01-10"]
+    )
+    async def test_unreadable_watermark_loads_no_baseline(
+        self, hass: HomeAssistant, hass_storage: dict[str, Any], watermark: object
+    ) -> None:
+        """An unreadable watermark fails closed instead of vanishing."""
+        payload = {**_watermark_payload(), "upgrade_watermark": watermark}
+        _preset(hass_storage, storage_key("entry-wm-bad"), payload, minor_version=3)
+        guard = ReservationIdentityGuard(hass, "entry-wm-bad")
+        await guard.async_load()
+
+        assert guard.baseline is None
+        assert guard.write_refusal("res-1") == REFUSAL_NO_BASELINE
+
+    async def _assert_unstored_until_refresh(
+        self, guard: ReservationIdentityGuard, hass_storage: dict[str, Any]
+    ) -> None:
+        """Check writes stay unstored until a refresh stores the baseline.
+
+        Args:
+            guard: The guard whose watermark save failed.
+            hass_storage: The storage fixture.
+        """
+        watermark = guard.upgrade_watermark
+        assert watermark == datetime(2026, 6, 3, 12, tzinfo=UTC)
+        assert guard.write_refusal("res-1") == REFUSAL_UNSTORED
+
+        assert await _accept(
+            guard,
+            [_reservation("res-1", CODE_A, check_out_days=10)],
+            path=RESERVATIONS_API_V3,
+        )
+
+        assert guard.write_refusal("res-1") is None
+        stored = hass_storage[storage_key("entry-wm-unstored")]["data"]
+        assert stored["upgrade_watermark"] == watermark.isoformat()
+
+    async def test_failed_checked_save_marks_unstored(
+        self,
+        hass: HomeAssistant,
+        hass_storage: dict[str, Any],
+        freezer: FrozenDateTimeFactory,
+    ) -> None:
+        """A watermark that could not be stored refuses every write."""
+        freezer.move_to(_MIGRATE_NOW)
+        _preset(
+            hass_storage,
+            storage_key("entry-wm-unstored"),
+            _watermark_payload(watermark=None, bootstrap_codes={CODE_B: "old-1"}),
+            minor_version=2,
+        )
+        guard = ReservationIdentityGuard(hass, "entry-wm-unstored")
+        with _disk_full(guard._store):
+            await guard.async_load()
+
+        await self._assert_unstored_until_refresh(guard, hass_storage)
+
+    async def test_deferred_checked_save_marks_unstored(
+        self,
+        hass: HomeAssistant,
+        hass_storage: dict[str, Any],
+        freezer: FrozenDateTimeFactory,
+    ) -> None:
+        """A watermark save deferred while stopping is not stored."""
+        freezer.move_to(_MIGRATE_NOW)
+        _preset(
+            hass_storage,
+            storage_key("entry-wm-unstored"),
+            _watermark_payload(watermark=None, bootstrap_codes={CODE_B: "old-1"}),
+            minor_version=2,
+        )
+        guard = ReservationIdentityGuard(hass, "entry-wm-unstored")
+        hass.set_state(CoreState.stopping)
+        try:
+            await guard.async_load()
+        finally:
+            hass.set_state(CoreState.running)
+
+        await self._assert_unstored_until_refresh(guard, hass_storage)
+
+
+class TestUpgradeWatermarkRefusal:
+    """Targets not proven after the watermark are refused (FR-007, FR-008)."""
+
+    @pytest.mark.parametrize(
+        ("check_out", "refused"),
+        [
+            (_WATERMARK - timedelta(hours=1), True),
+            (_WATERMARK, True),
+            (_WATERMARK + timedelta(seconds=1), False),
+        ],
+        ids=["before", "at", "after"],
+    )
+    async def test_known_bound_relative_to_watermark(
+        self,
+        hass: HomeAssistant,
+        hass_storage: dict[str, Any],
+        check_out: datetime,
+        refused: bool,
+    ) -> None:
+        """A known check-out must fall strictly after the watermark."""
+        guard = await _watermark_guard(
+            hass,
+            hass_storage,
+            "entry-wm-known",
+            hints={"res-1": _known_hint(check_out)},
+        )
+        refusal = guard.classify_write_refusal("res-1")
+
+        if refused:
+            assert refusal is not None
+            assert refusal.message == REFUSAL_UPGRADE_WATERMARK.format(
+                reservation_id="res-1"
+            )
+            assert refusal.missing_current_code is False
+        else:
+            assert refusal is None
+
+    @pytest.mark.parametrize(
+        ("floor", "refused"),
+        [("2030-01-09", True), ("2030-01-10", True), ("2030-01-11", False)],
+        ids=["before", "at", "after"],
+    )
+    async def test_floor_bound_relative_to_watermark(
+        self,
+        hass: HomeAssistant,
+        hass_storage: dict[str, Any],
+        floor: str,
+        refused: bool,
+    ) -> None:
+        """An unknown-timing floor is compared at 00:00 UTC (US2-S5)."""
+        guard = await _watermark_guard(
+            hass,
+            hass_storage,
+            "entry-wm-floor",
+            hints={
+                "res-1": {"timing_status": "unknown", "check_out_floor": floor},
+            },
+        )
+        assert (guard.write_refusal("res-1") is not None) is refused
+
+    @pytest.mark.parametrize("hint", [None, {"timing_status": "unknown"}])
+    async def test_no_hint_is_refused(
+        self,
+        hass: HomeAssistant,
+        hass_storage: dict[str, Any],
+        hint: dict[str, Any] | None,
+    ) -> None:
+        """No proven bound at all is refused (US2-S6)."""
+        guard = await _watermark_guard(
+            hass,
+            hass_storage,
+            "entry-wm-no-hint",
+            hints=None if hint is None else {"res-1": hint},
+        )
+        assert guard.write_refusal("res-1") == REFUSAL_UPGRADE_WATERMARK.format(
+            reservation_id="res-1"
+        )
+
+    @pytest.mark.parametrize(
+        ("configured", "stored", "refused"),
+        [
+            (RESERVATIONS_API_LEGACY, RESERVATIONS_API_LEGACY, False),
+            (RESERVATIONS_API_V3, RESERVATIONS_API_LEGACY, True),
+            (RESERVATIONS_API_LEGACY, RESERVATIONS_API_V3, True),
+            (None, RESERVATIONS_API_LEGACY, True),
+        ],
+        ids=["legacy-legacy", "v3-configured", "v3-baseline", "default-v3"],
+    )
+    async def test_path_decides_whether_refusal_applies(
+        self,
+        hass: HomeAssistant,
+        hass_storage: dict[str, Any],
+        configured: str | None,
+        stored: str,
+        refused: bool,
+    ) -> None:
+        """Only a pure legacy entry is exempt (US2-S9)."""
+        guard = await _watermark_guard(
+            hass,
+            hass_storage,
+            "entry-wm-path",
+            configured=configured,
+            path=stored,
+            continuity=CONTINUITY_NOT_APPLICABLE
+            if stored == RESERVATIONS_API_LEGACY
+            else CONTINUITY_VERIFIED,
+        )
+        assert (guard.write_refusal("res-1") is not None) is refused
+
+    async def test_no_watermark_never_refuses(
+        self, hass: HomeAssistant, hass_storage: dict[str, Any]
+    ) -> None:
+        """Without a watermark nothing changes (FR-011)."""
+        guard = await _watermark_guard(
+            hass,
+            hass_storage,
+            "entry-wm-absent",
+            watermark=None,
+            hints={"res-1": _known_hint(datetime(2020, 1, 1, tzinfo=UTC))},
+        )
+        assert guard.write_refusal("res-1") is None
+
+    @pytest.mark.parametrize(
+        "earlier",
+        ["unstored", "unconfirmed", "ambiguous", "evidence", "missing_code"],
+    )
+    async def test_existing_refusals_take_precedence(
+        self,
+        hass: HomeAssistant,
+        hass_storage: dict[str, Any],
+        earlier: str,
+    ) -> None:
+        """Every earlier refusal is reported first (FR-008)."""
+        guard = await _watermark_guard(
+            hass,
+            hass_storage,
+            "entry-wm-precedence",
+            continuity=CONTINUITY_UNCONFIRMED
+            if earlier == "unconfirmed"
+            else CONTINUITY_VERIFIED,
+            codes={CODE_B: "res-2"} if earlier == "missing_code" else None,
+        )
+        guard._unstored = earlier == "unstored"
+        guard._ambiguous = earlier == "ambiguous"
+        expected = {
+            "unstored": REFUSAL_UNSTORED,
+            "unconfirmed": REFUSAL_UNCONFIRMED,
+            "ambiguous": REFUSAL_AMBIGUOUS,
+            "evidence": REFUSAL_EVIDENCE_UNAVAILABLE,
+            "missing_code": REFUSAL_NO_CODE.format(reservation_id="res-1"),
+        }[earlier]
+        with patch.object(
+            ConflictOnlyEvidence, "state", new_callable=PropertyMock
+        ) as state:
+            state.return_value = (
+                EVIDENCE_UNLOADED if earlier == "evidence" else EVIDENCE_READY
+            )
+            refusal = guard.classify_write_refusal("res-1")
+
+        assert refusal is not None
+        assert refusal.message == expected
+        assert refusal.missing_current_code is (earlier == "missing_code")
+
+    async def test_watermark_survives_shrink_grow_and_frozen(
+        self, hass: HomeAssistant, hass_storage: dict[str, Any]
+    ) -> None:
+        """Window changes and frozen evidence never move it (US2-S10)."""
+        _preset(
+            hass_storage,
+            conflict_evidence_storage_key("entry-wm-frozen"),
+            _evidence_payload(entries="bad"),
+        )
+        for entry_id in ("entry-wm-window", "entry-wm-frozen"):
+            guard = await _watermark_guard(hass, hass_storage, entry_id)
+            for past_days in (5, 150, 30):
+                await _accept(
+                    guard,
+                    [_reservation("res-1", CODE_A)],
+                    path=RESERVATIONS_API_V3,
+                    past_days=past_days,
+                )
+                assert guard.upgrade_watermark == _WATERMARK
+            stored = hass_storage[storage_key(entry_id)]["data"]
+            assert stored["upgrade_watermark"] == _WATERMARK.isoformat()
+
+    async def test_message_contains_only_reservation_id(
+        self, hass: HomeAssistant, hass_storage: dict[str, Any]
+    ) -> None:
+        """The refusal carries no code, date or guest data (FR-012)."""
+        guard = await _watermark_guard(
+            hass,
+            hass_storage,
+            "entry-wm-privacy",
+            hints={"res-1": _known_hint(_WATERMARK)},
+        )
+        message = guard.write_refusal("res-1")
+
+        assert message is not None
+        assert "res-1" in message
+        assert CODE_A not in message
+        assert "2030" not in message
+        assert "{" not in message
