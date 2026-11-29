@@ -19,8 +19,10 @@ and selected changes as below.
    as `checked_out` with `reservation_status: null` (feature 013, with the
    new bound below).
 2. A stay whose checkout is pending keeps its feature 011/013 status:
-   its source status with known timing, or `unknown` with the source
-   `reservation_status` when exact timing is unknown.
+   the existing segment-aware status with known timing (for example
+   `confirmed` for a future destination segment of a `checked_in`
+   stay), or `unknown` with the source `reservation_status` when exact
+   timing is unknown.
 3. A stay whose checkout is indeterminate is published as `unknown`
    with the source `reservation_status`. It stays in the coordinator
    data for as long as the unchanged history window includes it.
