@@ -113,7 +113,10 @@ only for an entry whose sweep stored a map. A missing field cannot tell
 "earlier release" from "never had one". The stored minor version can.
 `{}` counts, because an earlier release may have emptied the map by
 retirement. Home Assistant saves the migrated payload during the load,
-so a restart reads the same value (FR-005). A downgrade then re-upgrade
+but that save only logs a failure. The guard therefore saves it again
+with the checked save and, on failure, refuses writes as unstored until
+a refresh persists the baseline, so a restart reads the same value
+before any write relies on it (FR-005). A downgrade then re-upgrade
 re-derives a later watermark. That is safe: the later value only
 refuses more, and the earlier release may have retired more pairs while
 it ran.

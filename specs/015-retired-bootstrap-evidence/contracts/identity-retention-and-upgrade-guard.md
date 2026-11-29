@@ -29,8 +29,10 @@ refusal category are added. Evidence retention rules change.
 
 - It exists only for a baseline migrated from identity store minor 1 or
   2 whose `bootstrap_codes` was not `null`.
-- Its value is the first-load time plus two days, persisted during the
-  load and unchanged afterwards.
+- Its value is the first-load time plus two days, unchanged afterwards.
+- The load confirms it with a checked save. Until it is confirmed
+  persisted, every write is refused with the existing unstored-baseline
+  message.
 
 ## Write refusal (current targets)
 

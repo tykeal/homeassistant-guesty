@@ -29,9 +29,10 @@ discarded.
 3. **Upgrade watermark (FR-005, FR-006)**: The identity `Store` minor
    version goes from 2 to 3. Migrating a minor 1 or 2 payload that holds
    a `bootstrap_codes` map, empty or not, stores
-   `upgrade_watermark = load time + 2 days` (UTC ISO). Home Assistant
-   saves the migrated payload at once, so the value never moves. No
-   other path creates one.
+   `upgrade_watermark = load time + 2 days` (UTC ISO). The guard
+   re-saves the migrated payload with the checked save and refuses
+   every write as unstored until it is persisted, so no write relies on
+   an unpersisted value. No other path creates one.
 4. **Watermark refusal (FR-007, FR-008)**: `classify_write_refusal`
    gains one last check, after the membership test. When a watermark
    exists and the configured path or the baseline path is v3, a current
@@ -175,8 +176,17 @@ Artifacts: [data-model.md](data-model.md),
     without bootstrap evidence never carries one.
   - Any other version still raises `NotImplementedError`.
 
-  Home Assistant `Store.async_load` then calls `async_save` with the
-  migrated payload, which persists the watermark before first use.
+  Home Assistant `Store.async_load` then calls plain `async_save` with
+  the migrated payload. That save only logs a failed write, so it cannot
+  prove persistence. `_IdentityStore` therefore records that this load
+  migrated a watermark, and `ReservationIdentityGuard.async_load` saves
+  the loaded payload again through `async_save_checked`. If that raises
+  `OSError` (`_DeferredWrite` included), the guard sets `_unstored`, so
+  every write is refused with the existing `REFUSAL_UNSTORED` until a
+  refresh stores the baseline, which carries the watermark, through
+  `async_store`. An unpersisted watermark therefore never authorizes a
+  write. If Home Assistant restarts first, the next load re-derives a
+  later watermark, which only refuses more.
 
 ### Refusal
 
@@ -218,7 +228,12 @@ Artifacts: [data-model.md](data-model.md),
   when `coordinator.identity.upgrade_watermark` is set and the bound of
   the resolved `from_v3_api_dict` record is `None` or `<=` it. Any
   exception while computing the bound is also refused
-  (`upgrade_watermark`).
+  (`upgrade_watermark`). A record without verified segment dates never
+  reaches this check: `validate_record` already refuses it as
+  `malformed`, and a partial record is refused there too. A segment
+  check-out date the validator filled from the top-level date is the
+  record's local check-out date, so it yields a date-level bound like
+  any other.
 - `_BY_ID_HINTS["upgrade_watermark"]` holds the fixed hint text from the
   contract. `_check_by_id_write` needs no change: the watermark never
   changes, and the record does not change between authorization and
@@ -324,14 +339,17 @@ releasenotes/notes/retained-bootstrap-evidence-327-<hex>.yaml
 - Migration: minor 1 and 2 payloads with a non-empty map, `{}`, `None`
   and a missing map; a non-mapping payload; the watermark equals frozen
   now + 2 days; storage is rewritten as minor 3; a restart keeps the
-  same value; an unreadable watermark loads no baseline.
+  same value; an unreadable watermark loads no baseline. A failed or
+  deferred checked save after migration refuses writes as unstored
+  until a refresh stores the baseline with the same watermark.
 - Refusal: exact bound before, at and after the watermark; unknown
   timing with a floor before and after; no hint; legacy configured path
   with a legacy baseline is not refused; a fallback-served target is
   refused before routing; no 012 refresh and no 014 read follow.
-- By-ID: a record before the watermark, at it, after it, and with no
-  dates; a record whose zone is uncached uses the date-level bound; zero
-  write requests on refusal; message privacy.
+- By-ID: a record before the watermark, at it, and after it; a record
+  with no dates stays `malformed`; a record whose zone is uncached uses
+  the date-level bound; zero write requests on refusal; message
+  privacy.
 - Commands: `uv run pytest tests/`,
   `uv run ruff check custom_components/ tests/ scripts/`,
   `uv run --group releasenotes mypy custom_components/ tests/ scripts/`,

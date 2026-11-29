@@ -42,6 +42,9 @@ Write the tests first, phase by phase:
      first two, and that storage was rewritten as minor 3.
    - Reload and check the same value.
    - An unreadable stored watermark loads no baseline.
+   - Make the checked save after migration fail, and separately defer
+     it: writes are refused as unstored until a refresh stores the
+     baseline, which then holds the same watermark.
 3. **Refusal**:
    - With a watermark, a v3 baseline and a current target, test a known
      check-out before, at and after the watermark.
@@ -52,9 +55,11 @@ Write the tests first, phase by phase:
      reads on refusal.
 4. **By-ID**:
    - With a watermark, a record read for an absent target with a bound
-     before it, at it, or with no dates is refused as `found_refused` /
+     before it or at it is refused as `found_refused` /
      `upgrade_watermark`.
    - A record after the watermark writes normally.
+   - A record with no segment dates keeps the existing `found_refused` /
+     `malformed` outcome.
    - A record whose zone is not cached uses the date-level bound: it is
      refused when that bound is at or before the watermark and writes
      normally when it is after.
@@ -66,5 +71,10 @@ Write the tests first, phase by phase:
 2. Open `.storage/guesty.<entry_id>.reservations_identity`. It should
    show `"minor_version": 3` and an `upgrade_watermark` two days after the
    restart.
-3. Writes to stays that checked out before that instant are refused with
-   the upgrade-watermark message; current stays are unaffected.
+3. A write is refused with the upgrade-watermark message when the
+   target's check-out lower bound is at or before that instant. The
+   bound is the exact check-out when timing is known, otherwise 00:00
+   UTC of the day before the local check-out date. This includes stays
+   already checked out and guests checking out within about two days of
+   the upgrade (longer for unknown timing). Stays whose bound is after
+   the watermark are unaffected.

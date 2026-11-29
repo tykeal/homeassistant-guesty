@@ -25,6 +25,9 @@ Every other field is unchanged.
 - It is set only by the minor 1/2 → 3 migration, and only when the
   stored `bootstrap_codes` is not `None`. The value is
   `datetime.now(UTC) + timedelta(days=2)`.
+- The guard confirms it with a checked save during the load. A failed
+  or deferred save marks the guard unstored (writes refused) until a
+  refresh stores the baseline.
 - It is never set, moved or cleared afterwards. Every refresh, bootstrap
   and frozen hold carries the previous value.
 - `to_dict` always writes the key, with `null` when absent. `from_dict`
