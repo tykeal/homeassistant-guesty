@@ -1,0 +1,16 @@
+---
+# SPDX-FileCopyrightText: 2026 Andrew Grimberg <tykeal@bardicgrove.org>
+# SPDX-License-Identifier: Apache-2.0
+
+fixes:
+  - |
+    A reservation whose checkout has passed is no longer listed in
+    `upcoming_reservations` or selected over a future booking on a
+    listing without a verified timezone (#297). Its checkout date is
+    now treated as passed once it is before the local date in every
+    real timezone, instead of a day later. While the checkout date may
+    already have passed in the listing's timezone, the stay keeps an
+    uncertain `unknown` status, is left out of `upcoming_reservations`
+    and is selected only when no confirmed or checked-in stay remains.
+    The reservation history and write behavior are unchanged. Setting
+    the listing's timezone in Guesty makes the checkout day decidable.
