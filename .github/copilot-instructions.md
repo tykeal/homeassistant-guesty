@@ -51,6 +51,7 @@ Python >=3.14.2: Full type annotations, 100% docstring coverage,
 async/await patterns, frozen dataclasses for DTOs
 
 ## Recent Changes
+- 016-past-reservation-cutoff: Plan a past/pending/indeterminate checkout cutoff for upcoming and selection
 - 015-retired-bootstrap-evidence: Plan bootstrap evidence retention and an upgrade watermark guard
 - 011-v3-listing-local-times-plan: Plan V3 listing-local time resolution with stdlib `datetime`/`zoneinfo`
 - 007-listing-filtering: Added Python ≥3.14.2 (mypy target 3.14, ruff target py314) + homeassistant ≥2026.4.0, httpx ≥0.28, voluptuous (via HA)
