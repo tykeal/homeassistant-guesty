@@ -11,6 +11,7 @@ Auto-generated from feature plans. Last updated: 2026-11-20
 - Python ≥3.14.2 (mypy target 3.14, ruff target py314) + homeassistant ≥2026.4.0, httpx ≥0.28, voluptuous (via HA) (007-listing-filtering)
 - HA config entry options (persistent key-value via `entry.options`) (007-listing-filtering)
 - Python standard-library `datetime`/`zoneinfo` for V3 local-time resolution (011-v3-listing-local-times-plan)
+- HA `Store` identity baseline, minor version 3 with upgrade watermark (015-retired-bootstrap-evidence)
 
 - Python >=3.14.2 + Home Assistant >=2026.4.0, httpx >=0.28 (006-actions-plan)
 - Python >=3.14.2 + Home Assistant >=2026.4.0, httpx >=0.28 (002-plan-listings)
@@ -50,6 +51,7 @@ Python >=3.14.2: Full type annotations, 100% docstring coverage,
 async/await patterns, frozen dataclasses for DTOs
 
 ## Recent Changes
+- 015-retired-bootstrap-evidence: Plan bootstrap evidence retention and an upgrade watermark guard
 - 011-v3-listing-local-times-plan: Plan V3 listing-local time resolution with stdlib `datetime`/`zoneinfo`
 - 007-listing-filtering: Added Python ≥3.14.2 (mypy target 3.14, ruff target py314) + homeassistant ≥2026.4.0, httpx ≥0.28, voluptuous (via HA)
 - 006-actions-plan: Added Python >=3.14.2 +
