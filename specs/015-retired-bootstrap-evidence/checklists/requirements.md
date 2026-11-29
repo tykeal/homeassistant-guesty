@@ -39,10 +39,13 @@ SPDX-License-Identifier: Apache-2.0
 - The choice between retaining aged-out bootstrap evidence and refusing
   writes that depended on it was derived from the owner's rules (keep only
   provably useful data, fail closed, prefer the simplest design) rather
-  than escalated. Refusal is chosen; the spec's Derived Decisions record
-  why, and the plan's research expands the comparison.
-- The watermark, the feature 013 retirement horizon, and the
-  found-but-refused category are named because they reuse existing
+  than escalated. Retention is chosen for pairs still held, because the
+  premise that justified retirement is false and code comparison needs no
+  dates; a refusal watermark covers only history an earlier release
+  already discarded. The spec's Derived Decisions record why, and the
+  plan's research expands the comparison.
+- The bootstrap map, the per-map bound, the conflict check and the
+  found-but-refused category are named because they are reused existing
   mechanisms; they are not new subsystems.
 - Reservations the one-time sweep never covered remain under feature 008's
   entry-level continuity and are explicitly out of scope.
