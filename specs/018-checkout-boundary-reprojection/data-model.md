@@ -44,9 +44,12 @@ reimplemented by the timer.
 
 ## State lifecycle
 
-1. **Accepted refresh**: Home Assistant publishes the newly accepted
-   `_publish_reservations` result; `_verified_snapshot` is replaced and the
-   coordinator schedules the earliest boundary from it.
+1. **Accepted refresh**: After awaited guest and identity work, the coordinator
+   runs `_publish_reservations` once more at the current instant and returns
+   that result. Home Assistant publishes it; `_verified_snapshot` is replaced
+   and the coordinator schedules the earliest boundary from it. The final
+   synchronous projection prevents a slow refresh from returning a pre-boundary
+   state after an intervening timer event.
 2. **Failed refresh with a verified snapshot**: existing stale handling
    re-projects the last accepted snapshot through `_publish_reservations`,
    keeps `snapshot_stale=True` and the last success false; refresh completion

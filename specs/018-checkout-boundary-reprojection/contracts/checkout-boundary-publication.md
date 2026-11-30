@@ -16,8 +16,10 @@ remain authoritative.
 ## Publications
 
 1. An accepted refresh publishes verified records using
-   `_publish_reservations` and schedules the earliest relevant future checkout
-   boundary from its new accepted snapshot.
+   `_publish_reservations` at the current instant after awaited guest and
+   identity work, then schedules the earliest relevant future checkout
+   boundary from its new accepted snapshot. This final synchronous projection
+   prevents a delayed refresh from returning a pre-boundary state.
 2. A failed refresh may re-project only the last verified snapshot using that
    same function. The displayed data stays stale and unavailable for
    write-safety purposes; a completed failure replaces/recomputes the timer.

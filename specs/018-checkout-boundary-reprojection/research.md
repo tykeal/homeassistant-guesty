@@ -71,14 +71,18 @@ and timer publications consistent.
 **Decision**: Derive the next boundary from the currently published subset of
 the accepted source snapshot. Resolve only with the loaded timezone cache,
 apply existing status/window/attribution filters, and select the segment using
-`_select_segment` for each attributed listing. Schedule only the selected
-temporal projection.
+`_select_segment` for partial or multi-segment attributions. For the
+single-record fast path, use the reservation-level checkout and its source
+segment's listing timezone when present.
 
 **Rationale**: Scanning raw records alone could schedule an untracked or
 out-of-window reservation. Scanning `self.data` alone loses the V3 source
 segment's listing ID after projection and can apply a parent's timezone to a
-child's local date. Reusing accepted records and their existing selection
-rules provides both publication equivalence and correct timezone identity.
+child's local date. The single-record fast path must be mirrored because
+legacy/fallback records have no segment list; `_select_segment([])` is invalid
+and differs from `_project`'s reservation-level handling. Reusing accepted
+records and their existing selection rules provides publication equivalence
+and correct timezone identity.
 
 **Alternatives considered**:
 
@@ -118,13 +122,21 @@ the same after an unsuccessful poll.
 **Decision**: Recompute/cancel the timer in the `finally` path of the
 coordinator's `_async_refresh` override, after the superclass has completed
 both success and failure handling. Timer callbacks also re-project and
-recompute.
+recompute. After all asynchronous guest and identity work, accepted refreshes
+must run the final shared publication synchronously at the current instant
+before returning their data.
 
 **Rationale**: An accepted refresh updates `self.data` and `_verified_snapshot`
 inside Home Assistant's refresh. A failure updates data to a stale
 re-projection before HA marks it unsuccessful. The wrapper's `finally`
 therefore sees the completed state for both paths and can atomically replace
 the prior timer.
+
+The initial accepted projection is needed to identify guest lookups. If those
+lookups or identity persistence cross a checkout instant, returning that
+earlier projection can overwrite the timer's newer state. A final pure
+projection after the awaits prevents that race without changing the accepted
+snapshot or making another request.
 
 **Alternatives considered**:
 

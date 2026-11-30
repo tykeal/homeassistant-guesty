@@ -100,8 +100,14 @@ boundary from the current accepted snapshot and registers exactly one
 
 Boundary discovery resolves the snapshot using only the already-loaded
 `_zone_cache`, then applies the same status, history window, attribution and
-segment choice as `_publish_reservations`/`_project`. It considers only
-temporal reservations whose selected projection can still change:
+segment choice as `_publish_reservations`/`_project`. It mirrors `_project`'s
+single-record fast path for legacy and single-segment records, using the
+reservation-level checkout and, when present, its segment's listing timezone.
+It calls `_select_segment` only for partial or multi-segment projections.
+This keeps the source segment's timezone identity without asking
+`_select_segment` to choose from the empty segment list used by legacy records.
+It considers only temporal reservations whose selected projection can still
+change:
 
 - exact aware `check_out`: schedule the instant when it is later than `now`;
 - verified local checkout date C: schedule local midnight at the start of
@@ -122,6 +128,13 @@ Otherwise it re-projects at the current UTC instant with the shared
 `_publish_reservations` function, retains `snapshot_stale` and
 `last_update_success`, notifies listeners once, then schedules the next
 boundary. It makes no API call.
+
+An accepted fetch first projects to discover guest IDs and resolve guest
+details. After all awaited guest and identity work, it MUST run
+`_publish_reservations` again at the current UTC instant and return that
+projection. Otherwise an exact checkout could pass during a slow guest lookup,
+then an older pending result could overwrite a correct timer publication. The
+final pass is synchronous and makes no additional request.
 
 `_async_refresh` recomputes the timer in its `finally` path after Home
 Assistant has applied either a successful result or a failed-refresh stale

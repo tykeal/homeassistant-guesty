@@ -38,6 +38,9 @@ each new behavior test before implementation and verify the intended failure.
 4. **Timer lifecycle and race safety**:
    - Multiple records with the same boundary cause one listener publication.
    - Repeated refreshes replace the timer; no candidate cancels it.
+   - Pause guest resolution across an exact checkout; the accepted refresh
+     returns a current-time projection, not its earlier pending result, both
+     with and without a timer already scheduled.
    - A callback from an older generation/snapshot is a no-op after accepted
      refresh replacement and after shutdown/unload.
    - A failed refresh keeps `snapshot_stale`, last-verified source records,
