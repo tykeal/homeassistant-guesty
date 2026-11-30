@@ -47,6 +47,15 @@ without weakening existing safeguards.
 - [ ] CHK013 Recovery behavior matches the live bootstrap lifecycle:
   re-added entries without prior registered entities skip the legacy
   sweep.
+- [ ] CHK014 The sweep-start marker is durably stored before the legacy
+  request, blocks automatic retries after interruption, and is cleared
+  only with the completed outcome.
+- [ ] CHK015 A failed preflight save prevents the legacy request.
+- [ ] CHK016 An interrupted sweep leaves writes blocked after reload and
+  is not automatically retried.
+- [ ] CHK017 The conflict-only evidence and final-baseline saves are
+  checked in order; failure of either leaves the durable pending marker
+  blocking writes after reload.
 
 ## Notes
 

@@ -34,6 +34,17 @@ running. A bounded, partial sweep must not be presented as complete.
 - An over-cap sweep stores none of that sweep's bootstrap pairs, rejected
   conflict-only pairs, or candidate hints. It records a durable
   incomplete-bootstrap verdict instead.
+- Before making the one-time legacy request, the guard MUST durably store
+  a pending-sweep marker. If this checked save fails, the request is not
+  made. A pending marker survives restart, refuses writes, and is never
+  retried automatically; only the existing entry-reset repair clears it.
+  The marker is cleared only when the completed sweep outcome and all
+  associated evidence have been durably stored.
+- Persistence order is: checked pending-baseline save; one legacy
+  request; checked conflict-only evidence save when applicable; then a
+  checked final-baseline save with the completed outcome and pending
+  marker cleared. If either checked result save fails, the durable
+  pending marker remains the reload verdict.
 - While that verdict is present, refuse every reservation write for the
   config entry, including writes to targets that appear in a retained
   baseline and writes that would otherwise use the 012 recovery refresh
@@ -97,14 +108,20 @@ writes without retaining any partial sweep evidence.
 4. **Given** an incomplete verdict, **When** refresh data is published,
    **Then** the existing availability and stale-data behavior is
    unchanged.
-5. **Given** an incomplete verdict, **When** the entry is explicitly
-   removed and re-added, **Then** the old verdict is no longer used, the
-   new entry follows the existing fresh-install path without a legacy
-   sweep, and writes still require every ordinary guard to pass.
-6. **Given** an over-cap sweep whose checked persistence fails,
-   **When** the guard continues running or restarts, **Then** an
-   in-memory refusal or a safely retried sweep prevents writes from
-   relying on an unstored verdict.
+5. **Given** a pending or incomplete verdict, **When** the entry is
+   explicitly removed and re-added, **Then** the old verdict is no
+   longer used, the new entry follows the existing fresh-install path
+   without a legacy sweep, and writes still require every ordinary
+   guard to pass.
+6. **Given** persistence fails before the sweep, **When** setup runs,
+   **Then** the legacy request is not made.
+7. **Given** a process stops after the sweep starts but before its
+   complete outcome is stored, **When** the entry reloads, **Then** the
+   pending marker refuses writes and the sweep is not automatically
+   retried, even if a later upstream search would return fewer pairs.
+8. **Given** either checked result save fails, **When** the entry
+   reloads, **Then** the pending marker refuses writes and the sweep is
+   not automatically retried.
 
 ### Edge Cases
 
@@ -131,23 +148,33 @@ writes without retaining any partial sweep evidence.
 - **FR-003**: An over-cap sweep MUST persist an incomplete verdict and
   MUST NOT persist any partial bootstrap pairs, rejected pairs, or
   candidate hints from that sweep.
-- **FR-004**: A persisted incomplete verdict MUST survive reload and
+- **FR-004**: Before making the legacy request, the guard MUST persist a
+  pending-sweep marker using checked storage. It MUST NOT issue the
+  request when that save fails.
+- **FR-005**: A pending marker MUST survive reload, refuse every
+  reservation write, and prevent an automatic retry. It MUST be cleared
+  only after the completed sweep outcome and all associated evidence
+  have been durably stored.
+- **FR-006**: A persisted incomplete verdict MUST survive reload and
   normal refreshes, and MUST refuse every reservation write before any
   012 refresh recovery or 014 by-ID fallback is attempted.
-- **FR-005**: The incomplete verdict MUST NOT alter read-only refresh,
+- **FR-007**: The incomplete verdict MUST NOT alter read-only refresh,
   entity publication, availability, stale-data handling, or existing
   identity/continuity/conflict checks.
-- **FR-006**: Only removing and re-adding the entry can clear an
-  incomplete verdict. The new entry MUST follow the existing fresh
+- **FR-008**: Only removing and re-adding the entry can clear a pending
+  or incomplete verdict. The new entry MUST follow the existing fresh
   install lifecycle without an added legacy request; subsequent writes
   MUST still pass all current-identity and evidence guards.
-- **FR-007**: A failed storage write MUST NOT authorize writes based on
+- **FR-009**: A failed storage write MUST NOT authorize writes based on
   an incomplete verdict that did not reach durable storage.
-- **FR-008**: Existing baselines lacking the verdict field MUST load
+- **FR-010**: Existing baselines lacking the verdict field MUST load
   without an overflow verdict, and their feature 015 upgrade watermark
   MUST be preserved.
-- **FR-009**: Bootstrap sweeps at or below the cap, failed sweeps, and
+- **FR-011**: Bootstrap sweeps at or below the cap, failed sweeps, and
   ambiguous sweeps MUST retain their existing behavior.
+- **FR-012**: The completed sweep outcome MUST be stored atomically with
+  its pending-marker transition so an interrupted or failed write cannot
+  silently turn an over-cap result into a retryable complete state.
 
 ### Key Entities
 
