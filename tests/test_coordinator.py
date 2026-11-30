@@ -9370,6 +9370,61 @@ class TestCheckoutBoundaryReprojection:
             == "checked_out"
         )
 
+    async def test_fold_reversal_schedules_an_earlier_segment_again(
+        self,
+        hass: HomeAssistant,
+        freezer: FrozenDateTimeFactory,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A reselected earlier segment keeps its date-reversal boundary."""
+        freezer.move_to(datetime(2000, 10, 28, 12, 0, tzinfo=UTC))
+        reservation = _dated_v3(
+            "res-fold-reselection",
+            [
+                _dated_seg("listing-001", "2000-10-27", "2000-10-28"),
+                _dated_seg("listing-002", "2000-10-28", "2000-10-30"),
+                _dated_seg("listing-001", "2000-10-30", "2000-10-31"),
+            ],
+        )
+        coordinator = _published_coordinator(
+            hass,
+            [reservation],
+            [
+                _dated_listing("listing-001", "America/Goose_Bay"),
+                _dated_listing("listing-002", "UTC"),
+            ],
+        )
+
+        timers = await _refresh_with_boundary_capture(coordinator, monkeypatch)
+        first_transition = datetime(2000, 10, 29, 3, 0, tzinfo=UTC)
+        date_reversal = datetime(2000, 10, 29, 3, 1, tzinfo=UTC)
+        second_midnight = datetime(2000, 10, 29, 4, 0, tzinfo=UTC)
+
+        assert timers[0][0] == first_transition
+        freezer.move_to(first_transition)
+        timers[0][1](first_transition)
+        assert timers[1][0] == date_reversal
+        assert (
+            _published(
+                coordinator.data,
+                "listing-001",
+                "res-fold-reselection",
+            ).check_out_local
+            == "2000-10-31"
+        )
+
+        freezer.move_to(date_reversal)
+        timers[1][1](date_reversal)
+        assert timers[2][0] == second_midnight
+        assert (
+            _published(
+                coordinator.data,
+                "listing-001",
+                "res-fold-reselection",
+            ).check_out_local
+            == "2000-10-28"
+        )
+
     async def test_projection_failure_clears_data_and_notifies_listeners(
         self,
         hass: HomeAssistant,

@@ -2565,27 +2565,36 @@ def _next_checkout_boundary(
                 and (reservation.raw_stay_count or 0) <= 1
             ):
                 segment = reservation.stay[0] if reservation.stay else None
-                zone = zone_of(segment.listing_id if segment else listing_id)
-                check_out = reservation.check_out
-                check_out_local = reservation.check_out_local
+                boundaries = [
+                    (
+                        reservation.check_out,
+                        reservation.check_out_local,
+                        zone_of(segment.listing_id if segment else listing_id),
+                    ),
+                ]
             else:
                 attributed, _unknown = _attribute_segments(reservation, known)
                 segments = attributed.get(listing_id)
                 if not segments:
                     continue
-                segment = _select_segment(segments, now, zone_of)
-                zone = zone_of(segment.listing_id)
-                check_out = segment.check_out
-                check_out_local = segment.check_out_local
+                boundaries = [
+                    (
+                        segment.check_out,
+                        segment.check_out_local,
+                        zone_of(segment.listing_id),
+                    )
+                    for segment in segments
+                ]
 
-            boundary = _checkout_boundary(
-                check_out,
-                check_out_local if reservation.is_v3 else None,
-                zone if reservation.is_v3 else None,
-                now,
-            )
-            if boundary is not None:
-                candidates.append(boundary)
+            for check_out, check_out_local, zone in boundaries:
+                boundary = _checkout_boundary(
+                    check_out,
+                    check_out_local if reservation.is_v3 else None,
+                    zone if reservation.is_v3 else None,
+                    now,
+                )
+                if boundary is not None:
+                    candidates.append(boundary)
     return min(candidates) if candidates else None
 
 
@@ -2615,7 +2624,14 @@ def _checkout_boundary(
         return None
     try:
         if zone is not None:
-            return _next_verified_date_boundary(checkout_date, zone, now)
+            return next(
+                (
+                    boundary
+                    for boundary in _verified_date_boundaries(checkout_date, zone)
+                    if boundary > now
+                ),
+                None,
+            )
         boundaries = (
             datetime.combine(checkout_date, time(10), tzinfo=UTC),
             datetime.combine(
@@ -2630,20 +2646,18 @@ def _checkout_boundary(
 
 
 @lru_cache(maxsize=512)
-def _next_verified_date_boundary(
+def _verified_date_boundaries(
     checkout_date: date,
     zone: ZoneInfo,
-    now: datetime,
-) -> datetime | None:
-    """Find the next instant where a verified local date changes checkout state.
+) -> tuple[datetime, ...]:
+    """Find verified-zone instants where a local date changes checkout state.
 
     Args:
         checkout_date: Listing-local checkout date.
         zone: Verified timezone for the listing.
-        now: Current UTC instant.
 
     Returns:
-        The next UTC instant where date-only checkout classification changes.
+        UTC instants where date-only checkout classification changes.
     """
     next_date = checkout_date + timedelta(days=1)
     candidates: set[datetime] = set()
@@ -2657,7 +2671,7 @@ def _next_verified_date_boundary(
             fold=fold,
         )
         boundary = local_midnight.astimezone(UTC)
-        if boundary > now and _checkout_date_changes_at(
+        if _checkout_date_changes_at(
             checkout_date,
             zone,
             boundary,
@@ -2681,7 +2695,7 @@ def _next_verified_date_boundary(
                 later,
                 earlier_offset,
             )
-            if transition > now and _checkout_date_changes_at(
+            if _checkout_date_changes_at(
                 checkout_date,
                 zone,
                 transition,
@@ -2690,7 +2704,7 @@ def _next_verified_date_boundary(
         earlier = later
         earlier_offset = later_offset
 
-    return min(candidates) if candidates else None
+    return tuple(sorted(candidates))
 
 
 def _find_zone_offset_transition(
