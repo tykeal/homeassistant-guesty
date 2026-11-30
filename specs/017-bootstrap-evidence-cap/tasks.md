@@ -135,12 +135,11 @@ changing unrelated identity, routing, or entity behavior.
   and `bootstrap_attempted=false` on the configured v3 route only.
   Preserve existing refusal precedence and ensure neither 012 recovery
   nor 014 by-ID fallback bypasses these states.
-- [ ] T008 Update only directly related refusal text and code
-  documentation in `custom_components/guesty/strings.json`,
-  `custom_components/guesty/translations/en.json`, and
-  `custom_components/guesty/identity.py`; explain when writes are
-  refused and the existing remove-and-re-add repair behavior. Keep the
-  translations identical where the repository requires it.
+- [ ] T008 Update the directly related `REFUSAL_*` text and code
+  documentation in `custom_components/guesty/identity.py`; distinguish
+  undecided v3, pending, and incomplete write refusals and state the
+  applicable retry or existing remove-and-re-add repair behavior. Do
+  not add a separate repair architecture.
 
 **Checkpoint**: Focused tests pass; the 008/012/013/014/015 guards and
 entity refresh behavior are unchanged.
