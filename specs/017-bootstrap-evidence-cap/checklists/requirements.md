@@ -56,6 +56,10 @@ without weakening existing safeguards.
 - [ ] CHK017 The conflict-only evidence and final-baseline saves are
   checked in order; failure of either leaves the durable pending marker
   blocking writes after reload.
+- [ ] CHK018 A fully stored at-or-under-cap or over-cap result clears
+  the pending marker; an over-cap verdict remains blocked, and an
+  incomplete or abandoned pending verdict remains blocked until the
+  existing entry-reset repair.
 
 ## Notes
 

@@ -37,9 +37,10 @@ running. A bounded, partial sweep must not be presented as complete.
 - Before making the one-time legacy request, the guard MUST durably store
   a pending-sweep marker. If this checked save fails, the request is not
   made. A pending marker survives restart, refuses writes, and is never
-  retried automatically; only the existing entry-reset repair clears it.
-  The marker is cleared only when the completed sweep outcome and all
-  associated evidence have been durably stored.
+  retried automatically. A successful checked final-baseline save clears
+  it only after the completed sweep outcome and all associated evidence
+  are durable. A pending marker left by interruption or a failed
+  checked result save requires the existing entry-reset repair.
 - Persistence order is: checked pending-baseline save; one legacy
   request; checked conflict-only evidence save when applicable; then a
   checked final-baseline save with the completed outcome and pending
@@ -50,13 +51,15 @@ running. A bounded, partial sweep must not be presented as complete.
   baseline and writes that would otherwise use the 012 recovery refresh
   or 014 by-ID fallback. Read-only refresh and entity publication remain
   unchanged.
-- The existing remove-and-re-add repair path is the only recovery. The
-  new config entry follows feature 008's existing fresh-install path,
-  which does not run a legacy sweep because it has no prior entry
-  identity to reconcile. The reset is explicit and discards the old
-  identity evidence; writes under the new entry still require all
-  ordinary current-identity and evidence checks. Reloading or refreshing
-  the old entry never clears the verdict.
+- The existing remove-and-re-add repair path is the only recovery for
+  an incomplete verdict or a pending marker left by interruption or a
+  failed checked result save. The new config entry follows feature 008's
+  existing fresh-install path, which does not run a legacy sweep because
+  it has no prior entry identity to reconcile. The reset is explicit and
+  discards the old identity evidence; writes under the new entry still
+  require all ordinary current-identity and evidence checks. Reloading
+  or refreshing the old entry never clears an incomplete or abandoned
+  pending verdict.
 - Older persisted baselines default to no overflow verdict. Their
   already-evicted pairs cannot be identified; feature 015's upgrade
   watermark remains the guard for that separately tracked loss.
@@ -98,10 +101,13 @@ writes without retaining any partial sweep evidence.
 
 1. **Given** a successful sweep with exactly 5,000 distinct verified
    pairs, **When** it is stored and reloaded, **Then** all pairs remain
-   present and the existing write guards decide each write.
+   present, the pending marker is cleared only after all sweep evidence
+   and the final baseline are durable, and the existing write guards
+   decide each write.
 2. **Given** a successful sweep with 5,001 distinct verified pairs,
-   **When** bootstrap completes, **Then** no pairs or hints from that
-   sweep are retained, and the durable incomplete verdict blocks writes.
+   **When** its checked final baseline is stored, **Then** no pairs or
+   hints from that sweep are retained, the pending marker is cleared,
+   and the durable incomplete verdict continues to block writes.
 3. **Given** an over-cap verdict, **When** the guard is reloaded or a
    normal refresh succeeds, **Then** the verdict remains and no write is
    authorized by continuity, recovery refresh, or by-ID evidence.
@@ -161,10 +167,13 @@ writes without retaining any partial sweep evidence.
 - **FR-007**: The incomplete verdict MUST NOT alter read-only refresh,
   entity publication, availability, stale-data handling, or existing
   identity/continuity/conflict checks.
-- **FR-008**: Only removing and re-adding the entry can clear a pending
-  or incomplete verdict. The new entry MUST follow the existing fresh
-  install lifecycle without an added legacy request; subsequent writes
-  MUST still pass all current-identity and evidence guards.
+- **FR-008**: A pending marker MUST clear after a successful checked
+  final-baseline save, and MUST remain write-blocking after interruption
+  or a failed checked result save. Only removing and re-adding the entry
+  can clear an incomplete verdict or an abandoned pending marker. The
+  new entry MUST follow the existing fresh-install lifecycle without an
+  added legacy request; subsequent writes MUST still pass all
+  current-identity and evidence guards.
 - **FR-009**: A failed storage write MUST NOT authorize writes based on
   an incomplete verdict that did not reach durable storage.
 - **FR-010**: Existing baselines lacking the verdict field MUST load
