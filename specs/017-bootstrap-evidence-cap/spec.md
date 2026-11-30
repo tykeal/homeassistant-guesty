@@ -37,7 +37,9 @@ running. A bounded, partial sweep must not be presented as complete.
 - Before making the one-time legacy request, the guard MUST durably store
   a pending-sweep marker. If this checked save fails, the request is not
   made and no pending verdict is adopted. The existing unstored refusal
-  remains until a baseline is stored; because no request occurred, a
+  remains until a baseline is stored. While a v3 baseline has
+  `bootstrap_attempted=false`, writes remain blocked before membership;
+  ordinary refreshes preserve that flag. Because no request occurred, a
   later setup may safely retry preflight.
 - A pending marker survives restart, refuses writes, and is never
   retried automatically. A successful checked final-baseline save clears
@@ -131,8 +133,9 @@ writes without retaining any partial sweep evidence.
    guard to pass.
 6. **Given** persistence fails before the sweep, **When** setup runs,
    **Then** the legacy request is not made and no pending verdict is
-   adopted; a later setup may safely retry preflight because no request
-   occurred.
+   adopted; writes remain blocked while the v3 bootstrap is undecided,
+   including after an ordinary refresh, and a later setup may safely
+   retry preflight because no request occurred.
 7. **Given** a process stops after the sweep starts but before its
    complete outcome is stored, **When** the entry reloads, **Then** the
    pending marker refuses writes and the sweep is not automatically
@@ -211,6 +214,12 @@ writes without retaining any partial sweep evidence.
   silently turn an over-cap result into a retryable complete state.
 - **FR-013**: If the conflict-only evidence save fails, the guard MUST
   not adopt the bootstrap map or hints or clear pending.
+- **FR-014**: For a v3 path with a baseline whose
+  `bootstrap_attempted=false`, the guard MUST refuse all reservation
+  writes before current-code membership, recovery refresh, or by-ID
+  fallback. An ordinary refresh MUST preserve the undecided state. A
+  legacy-path entry and a fresh install with its existing completed
+  fresh-install verdict are unaffected.
 
 ### Key Entities
 
