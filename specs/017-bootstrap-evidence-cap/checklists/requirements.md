@@ -68,6 +68,11 @@ without weakening existing safeguards.
 - [ ] CHK019 A v3 baseline with `bootstrap_attempted=false` remains
   write-blocked across ordinary refreshes until the sweep is decided;
   fresh-install and legacy-path behavior is unchanged.
+- [ ] CHK020 A preflight save deferred during Home Assistant shutdown
+  does not queue a pending marker or issue the legacy request; after
+  restart, the undecided v3 barrier remains and a later setup can retry.
+- [ ] CHK021 Pending and incomplete verdicts remain write-blocking if
+  the configured reservation route changes to legacy.
 
 ## Notes
 

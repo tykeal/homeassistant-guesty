@@ -136,20 +136,29 @@ writes without retaining any partial sweep evidence.
    adopted; writes remain blocked while the v3 bootstrap is undecided,
    including after an ordinary refresh, and a later setup may safely
    retry preflight because no request occurred.
-7. **Given** a process stops after the sweep starts but before its
+7. **Given** Home Assistant is stopping before the preflight save,
+   **When** setup attempts the checked pending save, **Then** it fails
+   without queuing a deferred final write, makes no legacy request, and
+   leaves no pending marker after restart; writes remain blocked while
+   v3 bootstrap is undecided and a later setup may retry.
+8. **Given** a process stops after the sweep starts but before its
    complete outcome is stored, **When** the entry reloads, **Then** the
    pending marker refuses writes and the sweep is not automatically
    retried, even if a later upstream search would return fewer pairs.
-8. **Given** conflict-only evidence persistence fails, **When** setup
+9. **Given** conflict-only evidence persistence fails, **When** setup
    continues, **Then** the guard retains pending, adopts no bootstrap
    pairs or hints, refuses writes, and does not repeat the sweep.
-9. **Given** evidence storage succeeds but the final baseline save fails,
+10. **Given** evidence storage succeeds but the final baseline save fails,
    **When** the running process persists the known outcome on a later
    checked save, **Then** writes remain refused until that save and the
    sweep is not repeated.
-10. **Given** a process restarts before that later checked save,
+11. **Given** a process restarts before that later checked save,
     **When** it loads the durable pending marker, **Then** writes remain
     refused and the sweep is not automatically retried.
+12. **Given** pending or incomplete evidence exists, **When** the
+    configured reservation route changes to legacy, **Then** every
+    reservation write remains refused until the existing repair path
+    clears that entry's evidence.
 
 ### Edge Cases
 
@@ -178,8 +187,10 @@ writes without retaining any partial sweep evidence.
   candidate hints from that sweep.
 - **FR-004**: Before making the legacy request, the guard MUST persist a
   pending-sweep marker using checked storage. It MUST NOT issue the
-  request when that save fails and MUST NOT adopt a pending verdict;
-  since no request occurred, a later setup may safely retry preflight.
+  request when that save fails and MUST NOT adopt a pending verdict.
+  If Home Assistant is stopping and the save would be deferred to its
+  final write, the guard MUST fail before queuing the pending payload.
+  Since no request occurred, a later setup may safely retry preflight.
 - **FR-005**: A pending marker MUST survive reload, refuse every
   reservation write, and prevent an automatic retry. It MUST be cleared
   only after the completed sweep outcome and all associated evidence
@@ -220,6 +231,9 @@ writes without retaining any partial sweep evidence.
   fallback. An ordinary refresh MUST preserve the undecided state. A
   legacy-path entry and a fresh install with its existing completed
   fresh-install verdict are unaffected.
+- **FR-015**: Pending and incomplete evidence MUST refuse all reservation
+  writes irrespective of the configured reservation route. Changing an
+  entry from v3 to legacy MUST NOT bypass either verdict.
 
 ### Key Entities
 
