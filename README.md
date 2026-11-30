@@ -155,6 +155,8 @@ known checkout boundary without an additional Guesty request: an
 exact checkout instant, the first instant the verified listing-local
 date advances beyond a date-only checkout, or 10:00 UTC on checkout
 date C and 12:00 UTC on C+1 when the listing timezone is unverified.
+If a timezone fold moves the local date back across that checkout date,
+the reversal is scheduled as another boundary.
 A timer event, an accepted refresh and a stale re-projection all use
 the same publication rules. The timer is replaced after refreshes and
 boundary events, and is cancelled when the entry shuts down. A slow

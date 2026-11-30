@@ -9051,6 +9051,28 @@ async def _refresh_with_boundary_capture(
 class TestCheckoutBoundaryReprojection:
     """Schedule local checkout state transitions from verified snapshots."""
 
+    async def test_stop_listener_is_event_loop_safe_and_removed_once(
+        self,
+        hass: HomeAssistant,
+    ) -> None:
+        """A stop callback is loop-safe and shutdown avoids double removal."""
+        remove_listener = MagicMock()
+        with patch.object(
+            type(hass.bus),
+            "async_listen_once",
+            autospec=True,
+            return_value=remove_listener,
+        ) as listen_once:
+            coordinator = _published_coordinator(hass, [], [])
+
+        stop_callback = listen_once.call_args.args[2]
+        assert getattr(stop_callback, "_hass_callback", False)
+        stop_callback(MagicMock())
+
+        await coordinator.async_shutdown()
+
+        remove_listener.assert_not_called()
+
     async def test_exact_checkout_schedules_api_free_reprojection(
         self,
         hass: HomeAssistant,
@@ -9309,13 +9331,13 @@ class TestCheckoutBoundaryReprojection:
             datetime(2018, 11, 4, 3, 0, tzinfo=UTC),
         ]
 
-    async def test_ambiguous_midnight_uses_first_occurrence(
+    async def test_ambiguous_midnight_reprojects_each_date_transition(
         self,
         hass: HomeAssistant,
         freezer: FrozenDateTimeFactory,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """A repeated local midnight schedules its first occurrence."""
+        """A repeated midnight can cross the checkout date more than once."""
         freezer.move_to(datetime(2000, 10, 28, 12, 0, tzinfo=UTC))
         coordinator = _published_coordinator(
             hass,
@@ -9330,9 +9352,139 @@ class TestCheckoutBoundaryReprojection:
 
         timers = await _refresh_with_boundary_capture(coordinator, monkeypatch)
 
-        assert [point for point, _callback, _cancel in timers] == [
-            datetime(2000, 10, 29, 3, 0, tzinfo=UTC),
-        ]
+        first_transition = datetime(2000, 10, 29, 3, 0, tzinfo=UTC)
+        repeated_date_transition = datetime(2000, 10, 29, 3, 1, tzinfo=UTC)
+        second_midnight = datetime(2000, 10, 29, 4, 0, tzinfo=UTC)
+
+        assert timers[0][0] == first_transition
+        freezer.move_to(first_transition)
+        timers[0][1](first_transition)
+        assert timers[1][0] == repeated_date_transition
+        assert (
+            _published(
+                coordinator.data,
+                "listing-001",
+                "res-fold-boundary",
+            ).status
+            == "checked_out"
+        )
+
+        freezer.move_to(repeated_date_transition)
+        timers[1][1](repeated_date_transition)
+        assert timers[2][0] == second_midnight
+        assert (
+            _published(
+                coordinator.data,
+                "listing-001",
+                "res-fold-boundary",
+            ).status
+            == "unknown"
+        )
+
+        freezer.move_to(second_midnight)
+        timers[2][1](second_midnight)
+        assert (
+            _published(
+                coordinator.data,
+                "listing-001",
+                "res-fold-boundary",
+            ).status
+            == "checked_out"
+        )
+
+    async def test_fold_reversal_schedules_an_earlier_segment_again(
+        self,
+        hass: HomeAssistant,
+        freezer: FrozenDateTimeFactory,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A reselected earlier segment keeps its date-reversal boundary."""
+        freezer.move_to(datetime(2000, 10, 28, 12, 0, tzinfo=UTC))
+        reservation = _dated_v3(
+            "res-fold-reselection",
+            [
+                _dated_seg("listing-001", "2000-10-27", "2000-10-28"),
+                _dated_seg("listing-002", "2000-10-28", "2000-10-30"),
+                _dated_seg("listing-001", "2000-10-30", "2000-10-31"),
+            ],
+        )
+        coordinator = _published_coordinator(
+            hass,
+            [reservation],
+            [
+                _dated_listing("listing-001", "America/Goose_Bay"),
+                _dated_listing("listing-002", "UTC"),
+            ],
+        )
+
+        timers = await _refresh_with_boundary_capture(coordinator, monkeypatch)
+        first_transition = datetime(2000, 10, 29, 3, 0, tzinfo=UTC)
+        date_reversal = datetime(2000, 10, 29, 3, 1, tzinfo=UTC)
+        second_midnight = datetime(2000, 10, 29, 4, 0, tzinfo=UTC)
+
+        assert timers[0][0] == first_transition
+        freezer.move_to(first_transition)
+        timers[0][1](first_transition)
+        assert timers[1][0] == date_reversal
+        assert (
+            _published(
+                coordinator.data,
+                "listing-001",
+                "res-fold-reselection",
+            ).check_out_local
+            == "2000-10-31"
+        )
+
+        freezer.move_to(date_reversal)
+        timers[1][1](date_reversal)
+        assert timers[2][0] == second_midnight
+        assert (
+            _published(
+                coordinator.data,
+                "listing-001",
+                "res-fold-reselection",
+            ).check_out_local
+            == "2000-10-28"
+        )
+
+    async def test_projection_failure_clears_data_and_notifies_listeners(
+        self,
+        hass: HomeAssistant,
+        freezer: FrozenDateTimeFactory,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A failed fresh projection makes entities unavailable immediately."""
+        freezer.move_to(_NOW)
+        coordinator = _published_coordinator(
+            hass,
+            [
+                _dated_v3(
+                    "res-projection-failure",
+                    [_dated_seg("listing-001", "2026-06-14", "2026-06-15")],
+                ),
+            ],
+            [_dated_listing("listing-001", "UTC")],
+        )
+        timers = await _refresh_with_boundary_capture(coordinator, monkeypatch)
+        boundary = timers[0][0]
+        previous_data = coordinator.data
+
+        with (
+            patch.object(
+                coordinator,
+                "_project_verified_snapshot",
+                side_effect=RuntimeError("projection failed"),
+            ),
+            patch.object(coordinator, "async_update_listeners") as update_listeners,
+        ):
+            freezer.move_to(boundary)
+            timers[0][1](boundary)
+
+        assert previous_data is not None
+        assert coordinator.data is None
+        assert coordinator.last_update_success
+        assert not coordinator.snapshot_stale
+        update_listeners.assert_called_once_with()
 
     async def test_skipped_local_date_boundary_uses_first_existing_instant(
         self,

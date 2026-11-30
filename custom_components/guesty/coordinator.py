@@ -18,6 +18,7 @@ from collections.abc import (
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, time, timedelta
+from functools import lru_cache
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -656,6 +657,7 @@ class ReservationsCoordinator(
         self._verified_snapshot: VerifiedSnapshot | None = None
         self._checkout_boundary_cancel: Callable[[], None] | None = None
         self._checkout_boundary_generation = 0
+        self._homeassistant_stop_received = False
         self.snapshot_stale = False
         self.stale_reservation_ids: frozenset[str] = frozenset()
         self._exclusions = ExclusionTracker()
@@ -677,9 +679,16 @@ class ReservationsCoordinator(
         self._remove_evidence_listener = self.identity.conflict_evidence.add_listener(
             self._reconcile_evidence_issues,
         )
+
+        @callback
+        def cancel_boundary_on_stop(_event: Any) -> None:
+            """Cancel the scheduled boundary on Home Assistant shutdown."""
+            self._homeassistant_stop_received = True
+            self._cancel_checkout_boundary()
+
         self._remove_stop_listener = hass.bus.async_listen_once(
             EVENT_HOMEASSISTANT_STOP,
-            lambda _event: self._cancel_checkout_boundary(),
+            cancel_boundary_on_stop,
         )
 
     @property
@@ -763,7 +772,8 @@ class ReservationsCoordinator(
         """Stop shared recovery fetches before this entry can be unloaded."""
         self._accepted_snapshot = None
         self._cancel_checkout_boundary()
-        self._remove_stop_listener()
+        if not self._homeassistant_stop_received:
+            self._remove_stop_listener()
         self._remove_evidence_listener()
         await super().async_shutdown()
         current = asyncio.current_task()
@@ -1545,6 +1555,7 @@ class ReservationsCoordinator(
                         "Could not re-project reservations at checkout boundary",
                         exc_info=True,
                     )
+                    self.data = None  # type: ignore[assignment]
             if self.data != previous_data:
                 self.async_update_listeners()
             self._schedule_checkout_boundary()
@@ -2557,27 +2568,36 @@ def _next_checkout_boundary(
                 and (reservation.raw_stay_count or 0) <= 1
             ):
                 segment = reservation.stay[0] if reservation.stay else None
-                zone = zone_of(segment.listing_id if segment else listing_id)
-                check_out = reservation.check_out
-                check_out_local = reservation.check_out_local
+                boundaries = [
+                    (
+                        reservation.check_out,
+                        reservation.check_out_local,
+                        zone_of(segment.listing_id if segment else listing_id),
+                    ),
+                ]
             else:
                 attributed, _unknown = _attribute_segments(reservation, known)
                 segments = attributed.get(listing_id)
                 if not segments:
                     continue
-                segment = _select_segment(segments, now, zone_of)
-                zone = zone_of(segment.listing_id)
-                check_out = segment.check_out
-                check_out_local = segment.check_out_local
+                boundaries = [
+                    (
+                        segment.check_out,
+                        segment.check_out_local,
+                        zone_of(segment.listing_id),
+                    )
+                    for segment in segments
+                ]
 
-            boundary = _checkout_boundary(
-                check_out,
-                check_out_local if reservation.is_v3 else None,
-                zone if reservation.is_v3 else None,
-                now,
-            )
-            if boundary is not None:
-                candidates.append(boundary)
+            for check_out, check_out_local, zone in boundaries:
+                boundary = _checkout_boundary(
+                    check_out,
+                    check_out_local if reservation.is_v3 else None,
+                    zone if reservation.is_v3 else None,
+                    now,
+                )
+                if boundary is not None:
+                    candidates.append(boundary)
     return min(candidates) if candidates else None
 
 
@@ -2607,13 +2627,14 @@ def _checkout_boundary(
         return None
     try:
         if zone is not None:
-            local_midnight = datetime.combine(
-                checkout_date + timedelta(days=1),
-                time.min,
-                tzinfo=zone,
+            return next(
+                (
+                    boundary
+                    for boundary in _verified_date_boundaries(checkout_date, zone)
+                    if boundary > now
+                ),
+                None,
             )
-            boundary = local_midnight.astimezone(UTC)
-            return boundary if boundary > now else None
         boundaries = (
             datetime.combine(checkout_date, time(10), tzinfo=UTC),
             datetime.combine(
@@ -2625,6 +2646,106 @@ def _checkout_boundary(
     except OverflowError:
         return None
     return next((boundary for boundary in boundaries if boundary > now), None)
+
+
+@lru_cache(maxsize=512)
+def _verified_date_boundaries(
+    checkout_date: date,
+    zone: ZoneInfo,
+) -> tuple[datetime, ...]:
+    """Find verified-zone instants where a local date changes checkout state.
+
+    Args:
+        checkout_date: Listing-local checkout date.
+        zone: Verified timezone for the listing.
+
+    Returns:
+        UTC instants where date-only checkout classification changes.
+    """
+    next_date = checkout_date + timedelta(days=1)
+    candidates: set[datetime] = set()
+
+    for fold in (0, 1):
+        local_midnight = datetime(
+            next_date.year,
+            next_date.month,
+            next_date.day,
+            tzinfo=zone,
+            fold=fold,
+        )
+        boundary = local_midnight.astimezone(UTC)
+        if _checkout_date_changes_at(
+            checkout_date,
+            zone,
+            boundary,
+        ):
+            candidates.add(boundary)
+
+    utc_midnight = datetime.combine(next_date, time.min, tzinfo=UTC)
+    scan_start = utc_midnight - timedelta(days=2)
+    scan_end = utc_midnight + timedelta(days=2)
+    step = timedelta(hours=1)
+    earlier = scan_start
+    earlier_offset = earlier.astimezone(zone).utcoffset()
+
+    while earlier < scan_end:
+        later = min(earlier + step, scan_end)
+        later_offset = later.astimezone(zone).utcoffset()
+        if later_offset != earlier_offset:
+            transition = _find_zone_offset_transition(
+                zone,
+                earlier,
+                later,
+                earlier_offset,
+            )
+            if _checkout_date_changes_at(
+                checkout_date,
+                zone,
+                transition,
+            ):
+                candidates.add(transition)
+        earlier = later
+        earlier_offset = later_offset
+
+    return tuple(sorted(candidates))
+
+
+def _find_zone_offset_transition(
+    zone: ZoneInfo,
+    earlier: datetime,
+    later: datetime,
+    earlier_offset: timedelta | None,
+) -> datetime:
+    """Find the first whole-second timezone offset change in an interval."""
+    while later - earlier > timedelta(seconds=1):
+        seconds = int((later - earlier).total_seconds())
+        midpoint = earlier + timedelta(seconds=seconds // 2)
+        if midpoint.astimezone(zone).utcoffset() == earlier_offset:
+            earlier = midpoint
+        else:
+            later = midpoint
+    return later
+
+
+def _checkout_date_changes_at(
+    checkout_date: date,
+    zone: ZoneInfo,
+    boundary: datetime,
+) -> bool:
+    """Return whether a date boundary changes checkout classification."""
+    before = boundary - timedelta(seconds=1)
+    checkout_date_value = checkout_date.isoformat()
+    return _checkout_outcome(
+        None,
+        checkout_date_value,
+        zone,
+        before,
+    ) != _checkout_outcome(
+        None,
+        checkout_date_value,
+        zone,
+        boundary,
+    )
 
 
 def _parse_local_date(value: str | None) -> date | None:
