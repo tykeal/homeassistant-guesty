@@ -5330,7 +5330,7 @@ class TestUpgradeVerification:
             "res-unknown": REFUSAL_REVALIDATING,
         }
 
-    async def test_step_2_accepted_refresh_saves_minor_three(
+    async def test_step_2_accepted_refresh_saves_minor_four(
         self, hass: HomeAssistant, hass_storage: dict[str, Any]
     ) -> None:
         """One accepted refresh restores the normal guards."""
@@ -5344,7 +5344,7 @@ class TestUpgradeVerification:
             guard_reservation_write(entry_data, "res-unknown", SERVICE_ADD_NOTE)
         saved = hass_storage[storage_key(entry.entry_id)]
         evidence = hass_storage[conflict_evidence_storage_key(entry.entry_id)]
-        assert saved["minor_version"] == 3
+        assert saved["minor_version"] == 4
         assert saved["data"]["revalidation_pending"] is False
         assert (
             saved["data"]["conflict_evidence_generation"]
@@ -5377,7 +5377,12 @@ class TestUpgradeVerification:
         during_save: list[str | None] = []
         original_save = _IdentityStore.async_save_checked
 
-        async def _save(self: _IdentityStore, data: dict[str, Any]) -> None:
+        async def _save(
+            self: _IdentityStore,
+            data: dict[str, Any],
+            *,
+            immediate_only: bool = False,
+        ) -> None:
             """Probe the restarted guard while its baseline is saved.
 
             Args:
@@ -5386,7 +5391,7 @@ class TestUpgradeVerification:
             """
             if recorded:
                 during_save.append(recorded[0].guard.write_refusal(_UPGRADE_ID))
-            await original_save(self, data)
+            await original_save(self, data, immediate_only=immediate_only)
 
         with patch.object(_IdentityStore, "async_save_checked", _save):
             coordinator = await self._setup(hass, entry, recorded)

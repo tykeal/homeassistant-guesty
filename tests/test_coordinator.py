@@ -6331,6 +6331,10 @@ class TestCoordinatorConflictEvidence:
         )
         await legacy.async_refresh()
         assert legacy.identity.write_refusal("res-1") is None
+        assert legacy.identity.baseline is not None
+        await legacy.identity.async_store(
+            replace(legacy.identity.baseline, bootstrap_attempted=True),
+        )
         entry = legacy.config_entry
         hass.config_entries.async_update_entry(
             entry, options={**entry.options, CONF_RESERVATIONS_API: RESERVATIONS_API_V3}
@@ -6744,6 +6748,7 @@ class TestVerifiedPublication:
             IdentityBaseline(
                 path=coordinator.reservations_path,
                 continuity=CONTINUITY_VERIFIED,
+                bootstrap_attempted=True,
             )
         )
 
@@ -8317,6 +8322,7 @@ async def _unknown_timing_coordinator(
         IdentityBaseline(
             path=coordinator.reservations_path,
             continuity=CONTINUITY_VERIFIED,
+            bootstrap_attempted=True,
         )
     )
     await coordinator.async_refresh()
@@ -8326,6 +8332,55 @@ async def _unknown_timing_coordinator(
 
 class TestIdentityPathSupplier:
     """The guard sees the configured path and stored floors (T014)."""
+
+    async def test_undecided_bootstrap_refuses_only_on_configured_v3(
+        self, hass: HomeAssistant, freezer: FrozenDateTimeFactory
+    ) -> None:
+        """A legacy rollback remains usable while v3 stays undecided."""
+        freezer.move_to(_NOW)
+        coordinator = await _unknown_timing_coordinator(hass)
+        baseline = coordinator.identity.baseline
+        assert baseline is not None
+        baseline.bootstrap_attempted = False
+
+        refusal = coordinator.identity.write_refusal("res-floor")
+        assert refusal is not None
+        assert "bootstrap" in refusal.lower()
+
+        coordinator.reservations_path = RESERVATIONS_API_LEGACY
+        assert coordinator.identity.write_refusal("res-floor") is None
+
+        coordinator.reservations_path = RESERVATIONS_API_V3
+        assert coordinator.identity.write_refusal("res-floor") == refusal
+
+    @pytest.mark.parametrize(
+        ("pending", "incomplete"),
+        [(True, False), (False, True)],
+    )
+    async def test_refresh_preserves_bootstrap_verdict(
+        self,
+        hass: HomeAssistant,
+        pending: bool,
+        incomplete: bool,
+    ) -> None:
+        """Refreshes cannot erase durable pending or incomplete verdicts."""
+        coordinator = _evidence_coordinator(hass, make_fetch_result([_coded("res-1")]))
+        identity = coordinator.identity
+        await identity.async_load()
+        identity._baseline = IdentityBaseline(
+            path=RESERVATIONS_API_V3,
+            continuity=CONTINUITY_VERIFIED,
+            codes={"CONF-res-1": "res-1"},
+            bootstrap_attempted=incomplete,
+            bootstrap_pending=pending,
+            bootstrap_incomplete=incomplete,
+        )
+
+        await coordinator.async_refresh()
+
+        assert identity.baseline is not None
+        assert identity.baseline.bootstrap_pending is pending
+        assert identity.baseline.bootstrap_incomplete is incomplete
 
     async def test_unknown_timing_refresh_stores_floor(
         self, hass: HomeAssistant, freezer: FrozenDateTimeFactory

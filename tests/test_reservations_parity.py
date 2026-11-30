@@ -407,6 +407,7 @@ class TestLegacyV3Parity:
             IdentityBaseline(
                 path=RESERVATIONS_API_V3,
                 continuity=CONTINUITY_VERIFIED,
+                bootstrap_attempted=True,
                 codes={"CONF-IDENTITY": "res-identity"},
                 candidates={
                     "res-identity": CandidateHint(

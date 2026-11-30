@@ -1,0 +1,16 @@
+# SPDX-FileCopyrightText: 2026 Andrew Grimberg <tykeal@bardicgrove.org>
+# SPDX-License-Identifier: Apache-2.0
+
+fixes:
+  - |
+    Legacy identity bootstrap sweeps with more than 5,000 distinct
+    verified confirmation-code mappings are discarded in full instead
+    of silently losing earlier mappings. No partial sweep evidence is
+    retained, and reservation writes remain refused on every route,
+    including by-ID recovery.
+upgrade:
+  - |
+    If a bootstrap sweep is incomplete or its final verdict remains
+    pending after a restart, remove and re-add the Guesty entry to
+    rebuild its identity evidence. Sweeps at or below the cap are
+    unchanged.

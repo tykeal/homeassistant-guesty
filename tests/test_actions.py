@@ -6118,6 +6118,45 @@ class TestByIdPreReadGuards:
         assert routes.writes == 0
 
     @_BY_ID_SERVICES
+    @pytest.mark.parametrize(
+        ("state", "route"),
+        [
+            ("undecided", RESERVATIONS_API_V3),
+            ("pending", RESERVATIONS_API_V3),
+            ("incomplete", RESERVATIONS_API_V3),
+            ("pending", RESERVATIONS_API_LEGACY),
+            ("incomplete", RESERVATIONS_API_LEGACY),
+        ],
+    )
+    async def test_bootstrap_refusal_blocks_recovery_and_by_id(
+        self,
+        hass: HomeAssistant,
+        service: str,
+        payload: dict[str, str],
+        state: str,
+        route: str,
+    ) -> None:
+        """Durable bootstrap verdicts precede both recovery read paths."""
+        entry = await _setup_entry(hass)
+        coordinator = _by_id_coordinator(hass, entry)
+        identity = coordinator.identity
+        assert identity.baseline is not None
+        identity.baseline.bootstrap_attempted = state == "incomplete"
+        identity.baseline.bootstrap_pending = state == "pending"
+        identity.baseline.bootstrap_incomplete = state == "incomplete"
+        coordinator.reservations_path = route
+
+        with by_id_network(
+            refresh=_refresh(), evidence=FakeConflictEvidence()
+        ) as routes:
+            text = await _by_id_refusal(hass, service, payload)
+
+        assert "bootstrap" in text.lower()
+        routes.fetch.assert_not_awaited()
+        assert routes.read.call_count == 0
+        assert routes.writes == 0
+
+    @_BY_ID_SERVICES
     async def test_invalid_identifier_reads_nothing(
         self, hass: HomeAssistant, service: str, payload: dict[str, str]
     ) -> None:

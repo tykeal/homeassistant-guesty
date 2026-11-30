@@ -19,6 +19,7 @@ key of the check itself.
 from __future__ import annotations
 
 import logging
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Final, Literal
@@ -55,8 +56,9 @@ _LOGGER = logging.getLogger(__name__)
 # Schema version of the persisted identity baseline.
 STORAGE_VERSION: Final[int] = 1
 
-# Minor version 2 marks a payload revalidated by feature 013 (R9).
-IDENTITY_STORAGE_MINOR_VERSION: Final[int] = 3
+# Minor version 2 marks revalidated payloads, minor 3 adds the feature
+# 015 upgrade watermark, and minor 4 records bootstrap verdicts.
+IDENTITY_STORAGE_MINOR_VERSION: Final[int] = 4
 
 # Schema version of the persisted conflict-only evidence (R7).
 CONFLICT_EVIDENCE_STORAGE_VERSION: Final[int] = 1
@@ -99,6 +101,8 @@ BOOTSTRAP_FRESH_INSTALL: Final[str] = "fresh_install"
 BOOTSTRAP_ALREADY_DONE: Final[str] = "already_done"
 BOOTSTRAP_AMBIGUOUS: Final[str] = "ambiguous"
 BOOTSTRAP_LEGACY_PATH: Final[str] = "legacy_path"
+BOOTSTRAP_PENDING: Final[str] = "pending"
+BOOTSTRAP_INCOMPLETE: Final[str] = "incomplete"
 
 # Unique-id marker of a reservation-backed entity, used to tell an
 # upgrading entry from a fresh install.
@@ -160,6 +164,22 @@ REFUSAL_UPGRADE_WATERMARK: Final[str] = (
     "Reservation '{reservation_id}' may predate identity evidence that "
     "an earlier Guesty integration release discarded, so its identity "
     "cannot be cross-checked and the write is refused."
+)
+REFUSAL_BOOTSTRAP_PENDING: Final[str] = (
+    "The one-time Guesty identity bootstrap has an unresolved result, "
+    "so reservation writes are refused. Remove and re-add the Guesty "
+    "entry to rebuild its identity evidence."
+)
+REFUSAL_BOOTSTRAP_INCOMPLETE: Final[str] = (
+    "The Guesty identity bootstrap is incomplete because it exceeded "
+    "its evidence limit, so partial results cannot authorize "
+    "reservation writes. Remove and re-add the Guesty entry to rebuild "
+    "its identity evidence."
+)
+REFUSAL_BOOTSTRAP_UNDECIDED: Final[str] = (
+    "The one-time Guesty identity bootstrap was not durably completed, "
+    "so writes on the v3 reservations path are refused. Complete a "
+    "successful bootstrap or switch to the legacy reservations path."
 )
 
 
@@ -474,6 +494,10 @@ class IdentityBaseline:
             sweep has already been decided for this entry, however
             it turned out. It is what makes the sweep genuinely
             one-time across restarts and reloads (FR-031d).
+        bootstrap_pending: Whether the durable preflight marker was
+            stored but no durable sweep verdict followed it.
+        bootstrap_incomplete: Whether the one-time sweep exceeded the
+            evidence cap and was discarded as a whole.
         legacy_codes: Legacy-path evidence retained when the entry
             moved to the v3 path, so one disjoint refresh cannot
             discard the only cross-path evidence there is.
@@ -496,6 +520,8 @@ class IdentityBaseline:
     updated: str = ""
     divergent: bool = False
     bootstrap_attempted: bool = False
+    bootstrap_pending: bool = False
+    bootstrap_incomplete: bool = False
     codes: dict[str, str] = field(default_factory=dict)
     legacy_codes: dict[str, str] | None = None
     bootstrap_codes: dict[str, str] | None = None
@@ -708,6 +734,8 @@ class IdentityBaseline:
             "updated": self.updated,
             "divergent": self.divergent,
             "bootstrap_attempted": self.bootstrap_attempted,
+            "bootstrap_pending": self.bootstrap_pending,
+            "bootstrap_incomplete": self.bootstrap_incomplete,
             "codes": dict(self.codes),
             "legacy_codes": (
                 dict(self.legacy_codes) if self.legacy_codes is not None else None
@@ -761,6 +789,18 @@ class IdentityBaseline:
         generation = data.get("conflict_evidence_generation", 0)
         if not _non_negative_int(generation):
             raise ValueError("conflict_evidence_generation")
+        attempted = data.get("bootstrap_attempted", False)
+        pending_bootstrap = data.get("bootstrap_pending", False)
+        incomplete_bootstrap = data.get("bootstrap_incomplete", False)
+        if any(
+            type(value) is not bool
+            for value in (attempted, pending_bootstrap, incomplete_bootstrap)
+        ):
+            raise ValueError("bootstrap verdict")
+        if (pending_bootstrap and (attempted or incomplete_bootstrap)) or (
+            incomplete_bootstrap and not attempted
+        ):
+            raise ValueError("bootstrap verdict")
         path = data.get("path", RESERVATIONS_API_LEGACY)
         if path not in (RESERVATIONS_API_LEGACY, RESERVATIONS_API_V3):
             raise ValueError("path")
@@ -794,9 +834,9 @@ class IdentityBaseline:
             continuity=continuity,
             updated=str(data.get("updated", "")),
             divergent=bool(data.get("divergent", False)),
-            bootstrap_attempted=bool(
-                data.get("bootstrap_attempted", False),
-            ),
+            bootstrap_attempted=attempted,
+            bootstrap_pending=pending_bootstrap,
+            bootstrap_incomplete=incomplete_bootstrap,
             codes=_optional_map(data.get("codes")) or {},
             legacy_codes=_optional_map(data.get("legacy_codes")),
             bootstrap_codes=_optional_map(data.get("bootstrap_codes")),
@@ -899,7 +939,9 @@ class _ReportingStore(Store[dict[str, Any]]):
             raise
         self._write_failed = False
 
-    async def async_save_checked(self, data: dict[str, Any]) -> None:
+    async def async_save_checked(
+        self, data: dict[str, Any], *, immediate_only: bool = False
+    ) -> None:
         """Save data, raising when the write did not reach storage.
 
         Writes are serialized by the store's lock, and a write always
@@ -918,6 +960,8 @@ class _ReportingStore(Store[dict[str, Any]]):
             _DeferredWrite: When the write was deferred to Home
                 Assistant's final write.
         """
+        if immediate_only and self.hass.state is CoreState.stopping:
+            raise _DeferredWrite("Storage write deferred")
         writes = self._writes
         deferred = self.hass.state is CoreState.stopping
         await self.async_save(data)
@@ -928,7 +972,7 @@ class _ReportingStore(Store[dict[str, Any]]):
 
 
 class _IdentityStore(_ReportingStore):
-    """The identity ``Store``, migrating minor versions 1 and 2 to 3.
+    """The identity ``Store``, migrating minor versions 1 through 3 to 4.
 
     Attributes:
         migrated_watermark: Whether the last load set an upgrade
@@ -944,7 +988,7 @@ class _IdentityStore(_ReportingStore):
         old_minor_version: int,
         old_data: Any,
     ) -> Any:
-        """Mark a pre-013 payload for revalidation and set a watermark.
+        """Mark old payloads for revalidation and bootstrap tracking.
 
         The payload keeps every field, so a rollback to a release
         that only knows minor version 1 or 2 still loads it. The
@@ -972,7 +1016,7 @@ class _IdentityStore(_ReportingStore):
             NotImplementedError: For any other version, so Home
                 Assistant keeps a newer minor payload as is.
         """
-        if old_major_version != STORAGE_VERSION or old_minor_version not in (1, 2):
+        if old_major_version != STORAGE_VERSION or old_minor_version not in (1, 2, 3):
             raise NotImplementedError
         if not isinstance(old_data, dict):
             # Left for ``async_load`` to treat as no baseline.
@@ -980,6 +1024,10 @@ class _IdentityStore(_ReportingStore):
         data = dict(old_data)
         if old_minor_version == 1:
             data["revalidation_pending"] = True
+        data.setdefault("bootstrap_pending", False)
+        data.setdefault("bootstrap_incomplete", False)
+        if old_minor_version == 3:
+            return data
         if data.get("bootstrap_codes") is not None:
             watermark = datetime.now(UTC) + timedelta(days=2)
             data["upgrade_watermark"] = watermark.isoformat()
@@ -1874,7 +1922,9 @@ class ReservationIdentityGuard:
         await self._evidence.async_load(expected)
         self._loaded = True
 
-    async def async_store(self, baseline: IdentityBaseline) -> None:
+    async def async_store(
+        self, baseline: IdentityBaseline, *, immediate_only: bool = False
+    ) -> None:
         """Persist a baseline, adopting it only once it is written.
 
         An unwritten baseline must not authorize a write: a restart
@@ -1888,8 +1938,48 @@ class ReservationIdentityGuard:
         Raises:
             OSError: If the baseline could not be written.
         """
-        await self._store.async_save_checked(baseline.to_dict())
+        if immediate_only:
+            await self._store.async_save_checked(
+                baseline.to_dict(),
+                immediate_only=True,
+            )
+        else:
+            await self._store.async_save_checked(baseline.to_dict())
         self._baseline = baseline
+
+    async def async_begin_bootstrap(self) -> bool:
+        """Durably mark a sweep pending before issuing its request.
+
+        A shutdown-deferred marker is not sufficient: after restart
+        there would be no way to tell whether the request was issued.
+
+        Returns:
+            True when the marker reached storage.
+        """
+        current = self._baseline or IdentityBaseline(path=RESERVATIONS_API_LEGACY)
+        pending = replace(
+            current,
+            bootstrap_pending=True,
+            bootstrap_incomplete=False,
+        )
+        try:
+            await self.async_store(pending, immediate_only=True)
+        except OSError as exc:
+            self._unstored = True
+            if isinstance(exc, _DeferredWrite):
+                _LOGGER.debug(
+                    "Reservation identity bootstrap preflight deferred "
+                    "while Home Assistant is stopping"
+                )
+            else:
+                _LOGGER.warning(
+                    "Could not persist the reservation identity bootstrap "
+                    "preflight (%s); the legacy sweep was not issued",
+                    type(exc).__name__,
+                )
+            return False
+        self._unstored = False
+        return True
 
     async def async_remove(self) -> None:
         """Delete the persisted baseline and evidence with the entry."""
@@ -2102,6 +2192,8 @@ class ReservationIdentityGuard:
             updated=updated,
             divergent=divergent,
             bootstrap_attempted=bool(previous and previous.bootstrap_attempted),
+            bootstrap_pending=bool(previous and previous.bootstrap_pending),
+            bootstrap_incomplete=bool(previous and previous.bootstrap_incomplete),
             codes=_bounded(observed, check_outs),
             legacy_codes=_retained_legacy(previous, path, check_outs),
             bootstrap_codes=bootstrap_codes,
@@ -2177,6 +2269,7 @@ class ReservationIdentityGuard:
         *,
         reservations: Iterable[GuestyReservation],
         failed: bool,
+        incomplete: bool = False,
         rejected_codes: Iterable[RejectedCode] = (),
         rejected_check_out_bounds: Mapping[str, str] | None = None,
     ) -> None:
@@ -2199,6 +2292,8 @@ class ReservationIdentityGuard:
             reservations: Fully verified reservations the sweep
                 retrieved.
             failed: Whether the sweep could not be completed.
+            incomplete: Whether a complete sweep exceeded the baseline
+                evidence cap and must be discarded.
             rejected_codes: The sweep's rejected ``(reservation_id,
                 code)`` pairs.
             rejected_check_out_bounds: Retirement-only check-out
@@ -2209,7 +2304,12 @@ class ReservationIdentityGuard:
                 path=RESERVATIONS_API_V3,
             )
             await self._store_bootstrap(
-                replace(current, bootstrap_attempted=True),
+                replace(
+                    current,
+                    bootstrap_attempted=True,
+                    bootstrap_pending=False,
+                    bootstrap_incomplete=False,
+                ),
             )
             return
 
@@ -2217,7 +2317,29 @@ class ReservationIdentityGuard:
         current = self._baseline or IdentityBaseline(
             path=RESERVATIONS_API_LEGACY,
         )
+        if incomplete:
+            await self._store_bootstrap(
+                replace(
+                    current,
+                    bootstrap_attempted=True,
+                    bootstrap_pending=False,
+                    bootstrap_incomplete=True,
+                ),
+            )
+            return
+
         evidence = self._evidence
+        evidence_before = {
+            "_entries": deepcopy(evidence._entries),
+            "_compromised": evidence._compromised,
+            "_saturated": evidence._saturated,
+            "_unstored": evidence._unstored,
+            "_revalidated": evidence._revalidated,
+            "_near_capacity": evidence._near_capacity,
+            "_generation": evidence._generation,
+            "_covered": evidence._covered,
+            "_covered_pending": evidence._covered_pending,
+        }
         evidence.record(
             rejected_codes,
             rejected_check_out_bounds or {},
@@ -2225,7 +2347,11 @@ class ReservationIdentityGuard:
             datetime.now(UTC),
         )
         evidence.advance(None)
-        await evidence.async_save()
+        if not await evidence.async_save():
+            for name, value in evidence_before.items():
+                setattr(evidence, name, value)
+            evidence._notify()
+            return
         merged = dict(current.candidates)
         merged.update(
             _retrieved_hints(
@@ -2237,6 +2363,8 @@ class ReservationIdentityGuard:
             replace(
                 current,
                 bootstrap_attempted=True,
+                bootstrap_pending=False,
+                bootstrap_incomplete=False,
                 bootstrap_codes=_bounded(
                     observe_codes(retrieved).mapping,
                     {
@@ -2253,15 +2381,12 @@ class ReservationIdentityGuard:
     async def _store_bootstrap(self, baseline: IdentityBaseline) -> None:
         """Persist a bootstrap verdict, tolerating a storage failure.
 
-        A failure leaves ``bootstrap_attempted`` unwritten, so the
-        sweep is reattempted at the next start. A save deferred while
-        Home Assistant stops is persisted by its final write instead,
-        so it is logged at debug level only; writes stay refused
-        either way. That is the only
-        honest outcome when nothing can be persisted: the alternative
-        is an in-memory flag that silently forgets itself anyway.
-        Writes stay refused throughout, because an unstored baseline
-        cannot authorize one.
+        A failed final save leaves the durable preflight marker
+        pending, so a restart refuses writes and does not repeat the
+        legacy sweep. The completed outcome is adopted in memory
+        behind ``_unstored`` and a later checked save can persist it.
+        A save deferred while Home Assistant stops is logged at debug
+        level only; writes stay refused either way.
 
         The verdict is nevertheless adopted in memory. The permitted
         legacy call has already been made, and discarding what it
@@ -2337,7 +2462,9 @@ class ReservationIdentityGuard:
             The refusal, or None when the write may go ahead.
         """
         baseline = self._baseline
-        if baseline is None or not baseline.is_usable:
+        if baseline is None:
+            return IdentityWriteRefusal(REFUSAL_NO_BASELINE)
+        if not baseline.is_usable:
             return IdentityWriteRefusal(REFUSAL_NO_BASELINE)
         if self._unstored:
             return IdentityWriteRefusal(REFUSAL_UNSTORED)
@@ -2358,6 +2485,15 @@ class ReservationIdentityGuard:
                     f"{REFUSAL_EVIDENCE_UNAVAILABLE} {REFUSAL_EVIDENCE_REPAIR}"
                 )
             return IdentityWriteRefusal(REFUSAL_EVIDENCE_UNAVAILABLE)
+        if baseline.bootstrap_pending:
+            return IdentityWriteRefusal(REFUSAL_BOOTSTRAP_PENDING)
+        if baseline.bootstrap_incomplete:
+            return IdentityWriteRefusal(REFUSAL_BOOTSTRAP_INCOMPLETE)
+        if (
+            not baseline.bootstrap_attempted
+            and self._reservations_path() == RESERVATIONS_API_V3
+        ):
+            return IdentityWriteRefusal(REFUSAL_BOOTSTRAP_UNDECIDED)
         if reservation_id not in baseline.current_ids():
             return IdentityWriteRefusal(
                 REFUSAL_NO_CODE.format(reservation_id=reservation_id),
@@ -2947,6 +3083,10 @@ async def async_bootstrap_identity(
         return BootstrapResult(reason=BOOTSTRAP_LEGACY_PATH)
 
     baseline = guard.baseline
+    if baseline is not None and baseline.bootstrap_pending:
+        return BootstrapResult(reason=BOOTSTRAP_PENDING)
+    if baseline is not None and baseline.bootstrap_incomplete:
+        return BootstrapResult(reason=BOOTSTRAP_INCOMPLETE)
     if baseline is not None and baseline.bootstrap_attempted:
         return BootstrapResult(reason=BOOTSTRAP_ALREADY_DONE)
 
@@ -2958,6 +3098,12 @@ async def async_bootstrap_identity(
             "identity bootstrap sweep",
         )
         return BootstrapResult(reason=BOOTSTRAP_FRESH_INSTALL)
+
+    if not await guard.async_begin_bootstrap():
+        return BootstrapResult(
+            reason=BOOTSTRAP_UNAVAILABLE,
+            error="bootstrap preflight could not be stored",
+        )
 
     source = LegacyReservationSource(api_client)
     try:
@@ -3000,22 +3146,60 @@ async def async_bootstrap_identity(
             pages=fetched.pages,
         )
 
+    verified_codes = observe_codes(verified).mapping
+    if len(verified_codes) > MAX_BASELINE_CODES:
+        await guard.async_record_bootstrap(
+            reservations=(),
+            failed=False,
+            incomplete=True,
+        )
+        _LOGGER.warning(
+            "The one-time legacy identity bootstrap sweep returned %d "
+            "verified confirmation code(s), exceeding the evidence "
+            "limit of %d; the entire sweep was discarded and writes "
+            "remain refused until the entry is removed and re-added",
+            len(verified_codes),
+            MAX_BASELINE_CODES,
+        )
+        return BootstrapResult(
+            reason=BOOTSTRAP_INCOMPLETE,
+            pages=fetched.pages,
+        )
+
     await guard.async_record_bootstrap(
         reservations=verified,
         failed=False,
         rejected_codes=fetched.rejected_codes,
         rejected_check_out_bounds=fetched.rejected_check_out_bounds,
     )
+    if guard.baseline is not None and guard.baseline.bootstrap_pending:
+        _LOGGER.warning(
+            "The one-time legacy identity bootstrap completed, but its "
+            "conflict evidence could not be stored; the durable pending "
+            "verdict remains and reservation writes stay refused"
+        )
+        return BootstrapResult(
+            reason=BOOTSTRAP_PENDING,
+            pages=fetched.pages,
+        )
+
     recorded = len((guard.baseline.bootstrap_codes or {}) if guard.baseline else {})
-    _LOGGER.info(
-        "One-time legacy identity bootstrap sweep complete: %d page(s), "
-        "%d reservation(s), %d confirmation code(s) recorded as "
-        "cross-path evidence. This is the only legacy reservation "
-        "search this entry will ever perform",
-        fetched.pages,
-        len(fetched.reservations),
-        recorded,
-    )
+    if guard._unstored:
+        _LOGGER.warning(
+            "The one-time legacy identity bootstrap sweep completed, but "
+            "its final baseline could not be stored; reservation writes "
+            "stay refused until a refresh persists it"
+        )
+    else:
+        _LOGGER.info(
+            "One-time legacy identity bootstrap sweep complete: %d page(s), "
+            "%d reservation(s), %d confirmation code(s) recorded as "
+            "cross-path evidence. This is the only legacy reservation "
+            "search this entry will ever perform",
+            fetched.pages,
+            len(fetched.reservations),
+            recorded,
+        )
     return BootstrapResult(
         reason=BOOTSTRAP_SWEPT,
         pages=fetched.pages,

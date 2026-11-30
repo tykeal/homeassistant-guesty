@@ -39,7 +39,7 @@ updates. Do not cut or suggest a release or pre-release.
 **Purpose**: Verify the current branch and affected lifecycle before
 changing source.
 
-- [ ] T001 Run the focused identity, action, and coordinator tests plus
+- [x] T001 Run the focused identity, action, and coordinator tests plus
   `uv run pytest tests/ -x -q`, `uv run ruff check custom_components/
   tests/ scripts/`, and
   `uv run --group releasenotes mypy custom_components/ tests/ scripts/`.
@@ -64,7 +64,7 @@ write-blocked without partial sweep evidence.
 
 > Write these tests first and observe them fail for the intended reason.
 
-- [ ] T002 [P] Add focused tests in `tests/test_identity.py` for:
+- [x] T002 [P] Add focused tests in `tests/test_identity.py` for:
   - exactly 5,000 distinct verified pairs all surviving persistence and
     reload, with pending cleared only after the completed outcome is
     durable; and 5,001 producing a durable incomplete verdict with no
@@ -86,7 +86,7 @@ write-blocked without partial sweep evidence.
   - pending/incomplete persistence and reload, schema-3-to-4 migration
     preserving the feature 015 watermark, strict marker validation, and
     refresh preservation.
-- [ ] T003 [P] Add focused tests in `tests/test_actions.py` and
+- [x] T003 [P] Add focused tests in `tests/test_actions.py` and
   `tests/test_coordinator.py` for:
   - the undecided `bootstrap_attempted=false` refusal on configured v3
     before current-code membership, 012 recovery, or 014 by-ID fallback;
@@ -108,13 +108,13 @@ remain green.
 **Purpose**: Implement the one-time checked persistence protocol without
 changing unrelated identity, routing, or entity behavior.
 
-- [ ] T004 In `custom_components/guesty/identity.py`, add and validate
+- [x] T004 In `custom_components/guesty/identity.py`, add and validate
   the durable pending and incomplete baseline fields; serialize and
   deserialize them strictly; migrate schema minor versions 1–3 to 4
   while preserving feature 015's version-3 watermark. Add an immediate
   checked-save option for preflight that raises before calling
   Home Assistant's store when shutdown would defer the write.
-- [ ] T005 In `custom_components/guesty/identity.py`, count distinct
+- [x] T005 In `custom_components/guesty/identity.py`, count distinct
   verified identity pairs before processing sweep-derived evidence.
   Keep `_bounded` unchanged elsewhere. Retain normal processing at or
   below 5,000; for overflow, store no evidence from that sweep and
@@ -124,18 +124,18 @@ changing unrelated identity, routing, or entity behavior.
   When only the final baseline save fails, retain the known completed
   outcome behind the unstored refusal and allow a later checked save to
   persist it without repeating the legacy request.
-- [ ] T006 In `custom_components/guesty/identity.py` and
+- [x] T006 In `custom_components/guesty/identity.py` and
   `custom_components/guesty/__init__.py`, carry all bootstrap state
   through refresh and setup. Suppress the legacy request when preflight
   cannot be durably stored; do not queue pending state during shutdown;
   retain the existing fresh-install path and never retry a durable
   pending sweep after reload.
-- [ ] T007 In `custom_components/guesty/identity.py`, implement
+- [x] T007 In `custom_components/guesty/identity.py`, implement
   pre-membership write refusals: pending and incomplete on every route,
   and `bootstrap_attempted=false` on the configured v3 route only.
   Preserve existing refusal precedence and ensure neither 012 recovery
   nor 014 by-ID fallback bypasses these states.
-- [ ] T008 Update the directly related `REFUSAL_*` text and code
+- [x] T008 Update the directly related `REFUSAL_*` text and code
   documentation in `custom_components/guesty/identity.py`; distinguish
   undecided v3, pending, and incomplete write refusals and state the
   applicable retry or existing remove-and-re-add repair behavior. Do
@@ -146,15 +146,15 @@ entity refresh behavior are unchanged.
 
 ## Phase 4: Polish and delivery
 
-- [ ] T009 Run the quickstart validation: focused tests, then
+- [x] T009 Run the quickstart validation: focused tests, then
   `uv run pytest tests/ -x -q`,
   `uv run ruff check custom_components/ tests/ scripts/`,
   `uv run --group releasenotes mypy custom_components/ tests/ scripts/`,
   and `uv run pre-commit run --all-files`. Resolve all failures.
-- [ ] T010 Add a Reno note under `releasenotes/notes/` describing the
+- [x] T010 Add a Reno note under `releasenotes/notes/` describing the
   fail-closed overflow behavior. Commit it separately from code and
   tests.
-- [ ] T011 Verify all applicable spec scenarios, CI checks, review
+- [x] T011 Verify all applicable spec scenarios, CI checks, review
   threads, and pushed commit signatures on the implementation PR. Flip
   only completed task checkboxes in this file and commit those
   checkbox-only changes separately.
