@@ -50,12 +50,17 @@ without weakening existing safeguards.
 - [ ] CHK014 The sweep-start marker is durably stored before the legacy
   request, blocks automatic retries after interruption, and is cleared
   only with the completed outcome.
-- [ ] CHK015 A failed preflight save prevents the legacy request.
+- [ ] CHK015 A failed preflight save prevents the legacy request, does
+  not adopt pending, and leaves later preflight safe because no request
+  occurred.
 - [ ] CHK016 An interrupted sweep leaves writes blocked after reload and
   is not automatically retried.
 - [ ] CHK017 The conflict-only evidence and final-baseline saves are
-  checked in order; failure of either leaves the durable pending marker
-  blocking writes after reload.
+  checked in order; evidence-save failure leaves pending set and adopts
+  no bootstrap maps/hints. Final-baseline failure keeps writes refused
+  until the known outcome is stored; if restart happens first, the
+  pending marker continues to block writes and requires entry-reset
+  repair.
 - [ ] CHK018 A fully stored at-or-under-cap or over-cap result clears
   the pending marker; an over-cap verdict remains blocked, and an
   incomplete or abandoned pending verdict remains blocked until the
