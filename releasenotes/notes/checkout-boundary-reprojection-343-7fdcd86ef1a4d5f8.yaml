@@ -1,0 +1,11 @@
+---
+# SPDX-FileCopyrightText: 2026 Andrew Grimberg <tykeal@bardicgrove.org>
+# SPDX-License-Identifier: Apache-2.0
+
+fixes:
+  - |
+    Reservation sensors now re-project the last accepted data at exact
+    checkout instants, verified listing-local date boundaries, and
+    unverified-timezone band edges. Boundary events make no Guesty
+    request, preserve stale state after failed refreshes, and cannot
+    override a newer accepted snapshot.
