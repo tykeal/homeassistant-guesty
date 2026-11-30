@@ -51,8 +51,8 @@ without weakening existing safeguards.
   request, blocks automatic retries after interruption, and is cleared
   only with the completed outcome.
 - [ ] CHK015 A failed preflight save prevents the legacy request, does
-  not adopt pending, and leaves later preflight safe because no request
-  occurred.
+  not adopt pending, blocks writes while bootstrap remains undecided,
+  and leaves later preflight safe because no request occurred.
 - [ ] CHK016 An interrupted sweep leaves writes blocked after reload and
   is not automatically retried.
 - [ ] CHK017 The conflict-only evidence and final-baseline saves are
@@ -65,6 +65,9 @@ without weakening existing safeguards.
   the pending marker; an over-cap verdict remains blocked, and an
   incomplete or abandoned pending verdict remains blocked until the
   existing entry-reset repair.
+- [ ] CHK019 A v3 baseline with `bootstrap_attempted=false` remains
+  write-blocked across ordinary refreshes until the sweep is decided;
+  fresh-install and legacy-path behavior is unchanged.
 
 ## Notes
 
