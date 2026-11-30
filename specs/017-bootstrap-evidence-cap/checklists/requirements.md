@@ -57,9 +57,10 @@ without weakening existing safeguards.
   is not automatically retried.
 - [ ] CHK017 The conflict-only evidence and final-baseline saves are
   checked in order; evidence-save failure leaves pending set and adopts
-  no bootstrap maps/hints, while final-baseline failure keeps writes
-  refused until the known outcome is stored or the pending marker is
-  loaded after restart.
+  no bootstrap maps/hints. Final-baseline failure keeps writes refused
+  until the known outcome is stored; if restart happens first, the
+  pending marker continues to block writes and requires entry-reset
+  repair.
 - [ ] CHK018 A fully stored at-or-under-cap or over-cap result clears
   the pending marker; an over-cap verdict remains blocked, and an
   incomplete or abandoned pending verdict remains blocked until the
