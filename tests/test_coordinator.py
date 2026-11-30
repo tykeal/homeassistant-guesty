@@ -9051,6 +9051,28 @@ async def _refresh_with_boundary_capture(
 class TestCheckoutBoundaryReprojection:
     """Schedule local checkout state transitions from verified snapshots."""
 
+    async def test_stop_listener_is_event_loop_safe_and_removed_once(
+        self,
+        hass: HomeAssistant,
+    ) -> None:
+        """A stop callback is loop-safe and shutdown avoids double removal."""
+        remove_listener = MagicMock()
+        with patch.object(
+            type(hass.bus),
+            "async_listen_once",
+            autospec=True,
+            return_value=remove_listener,
+        ) as listen_once:
+            coordinator = _published_coordinator(hass, [], [])
+
+        stop_callback = listen_once.call_args.args[2]
+        assert getattr(stop_callback, "_hass_callback", False)
+        stop_callback(MagicMock())
+
+        await coordinator.async_shutdown()
+
+        remove_listener.assert_not_called()
+
     async def test_exact_checkout_schedules_api_free_reprojection(
         self,
         hass: HomeAssistant,

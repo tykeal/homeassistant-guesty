@@ -657,6 +657,7 @@ class ReservationsCoordinator(
         self._verified_snapshot: VerifiedSnapshot | None = None
         self._checkout_boundary_cancel: Callable[[], None] | None = None
         self._checkout_boundary_generation = 0
+        self._homeassistant_stop_received = False
         self.snapshot_stale = False
         self.stale_reservation_ids: frozenset[str] = frozenset()
         self._exclusions = ExclusionTracker()
@@ -682,6 +683,7 @@ class ReservationsCoordinator(
         @callback
         def cancel_boundary_on_stop(_event: Any) -> None:
             """Cancel the scheduled boundary on Home Assistant shutdown."""
+            self._homeassistant_stop_received = True
             self._cancel_checkout_boundary()
 
         self._remove_stop_listener = hass.bus.async_listen_once(
@@ -770,7 +772,8 @@ class ReservationsCoordinator(
         """Stop shared recovery fetches before this entry can be unloaded."""
         self._accepted_snapshot = None
         self._cancel_checkout_boundary()
-        self._remove_stop_listener()
+        if not self._homeassistant_stop_received:
+            self._remove_stop_listener()
         self._remove_evidence_listener()
         await super().async_shutdown()
         current = asyncio.current_task()
