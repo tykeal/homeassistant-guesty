@@ -43,6 +43,8 @@ each new behavior test before implementation and verify the intended failure.
      with and without a timer already scheduled.
    - A callback from an older generation/snapshot is a no-op after accepted
      refresh replacement and after shutdown/unload.
+   - Through `tests/test_init.py`, schedule a boundary on a loaded entry,
+     unload the config entry, then verify its queued callback cannot publish.
    - A failed refresh keeps `snapshot_stale`, last-verified source records,
      and write-safety state unchanged during boundary publication.
 5. **No API calls**:

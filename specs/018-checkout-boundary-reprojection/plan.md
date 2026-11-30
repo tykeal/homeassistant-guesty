@@ -193,7 +193,8 @@ custom_components/guesty/
 └── coordinator.py          # replaceable timer and shared re-projection
 README.md                   # checkout boundary behavior
 tests/
-└── test_coordinator.py     # boundaries, freshness, stale and lifecycle
+├── test_coordinator.py     # boundaries, freshness, stale and lifecycle
+└── test_init.py            # config-entry unload cancellation
 releasenotes/notes/
 └── checkout-boundary-reprojection-343-<hex>.yaml
 ```
@@ -204,13 +205,24 @@ module or persistent entity is needed.
 
 ## Implementation Phases
 
-1. **Boundary calculation and timer lifecycle**: Add tests for exact checkout,
-   verified local-date, unverified 10:00/12:00 edges, coincident boundaries,
-   snapshot replacement, stale projection and timer shutdown. Implement
-   boundary calculation, one-shot registration, generation/snapshot guards,
-   refresh-finally recomputation, and shared stale/timer re-projection. Run the
-   focused coordinator tests and then all tests, Ruff and mypy.
-2. **Documentation and delivery**: Add README and agent-context updates, add
+Each implementation phase ends with the full unit suite, Ruff, mypy and
+pre-commit passing before the next phase begins. This keeps the task phases
+aligned with the constitution's phased-development gate.
+
+1. **Boundary publication**: Add tests for exact checkout, verified local-date,
+   unverified 10:00/12:00 edges, simultaneous boundaries, and source/timezone
+   selection. Implement candidate calculation, one-shot registration and
+   callback publication. Run the phase gate before freshness work.
+2. **Freshness and races**: Test refresh work spanning checkout, obsolete
+   queued callbacks and failed-refresh stale data. Add the final current-time
+   accepted projection, generation/snapshot checks, refresh-outcome timer
+   recomputation and the shared stale/timer re-projection helper. Run the phase
+   gate before lifecycle work.
+3. **Entry lifecycle**: Test repeated replacement, no-candidate cancellation,
+   shutdown and the real config-entry unload path. Ensure disabled/unloaded
+   entries cannot publish from a cancelled or already-queued callback. Run the
+   phase gate before documentation.
+4. **Documentation and delivery**: Add README and agent-context updates, add
    the Reno note in a separate commit, run full quickstart/pre-commit checks,
    and leave task checkbox updates for the final commit.
 
@@ -227,14 +239,16 @@ module or persistent entity is needed.
 - Cover multiple records sharing a boundary, earliest-boundary selection,
   timer replacement on repeated refresh, queued callback after snapshot
   replacement, and callback after shutdown.
+- Exercise the real `async_unload_entry` path after scheduling a boundary;
+  verify the callback is cancelled and cannot publish after entry unload.
 - Fail a refresh, trigger a boundary from the last verified snapshot and
   confirm the stale marker, entity availability and write-safety result do
   not change.
-- Run `uv run pytest tests/test_coordinator.py tests/test_reservation_sensor.py`,
+- At every implementation-phase checkpoint, run
   `uv run pytest tests/ -x -q`,
   `uv run ruff check custom_components/ tests/ scripts/`,
   `uv run --group releasenotes mypy custom_components/ tests/ scripts/`, and
-  `uv run pre-commit run --all-files`.
+  `uv run pre-commit run --all-files` before proceeding.
 
 ## Planning Scope
 
