@@ -51,6 +51,8 @@ or weakening snapshot, stale-data or write-safety guarantees.
   necessary.
 - [ ] CHK017 Documentation describes all boundary rules and fresh/stale
   publication behavior.
+- [ ] CHK018 The real config-entry unload path is tested with a scheduled
+  boundary; unloading cancels the callback and prevents later publication.
 
 ## Notes
 

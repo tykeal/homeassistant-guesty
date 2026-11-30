@@ -72,9 +72,6 @@ boundary without calling refresh and verify coordinator and sensor output.
     request counts.
   - A shared local midnight or band-edge callback updates simultaneous
     projections in one publication and schedules the next boundary.
-  - A failed refresh followed by a timer event re-projects the verified
-    snapshot while keeping `snapshot_stale` and failed-refresh availability
-    semantics unchanged.
 
 ### Implementation for User Story 1
 
@@ -92,6 +89,12 @@ boundary without calling refresh and verify coordinator and sensor output.
 
 **Checkpoint**: Each boundary changes the projection at the edge, with no
 extra request or feature 016/013 behavior change.
+
+**Phase gate before continuing**: Run
+`uv run pytest tests/ -x -q`,
+`uv run ruff check custom_components/ tests/ scripts/`,
+`uv run --group releasenotes mypy custom_components/ tests/ scripts/`, and
+`uv run pre-commit run --all-files`. All must pass before Phase 3.
 
 ## Phase 3: User Story 2 — Preserve freshness across refresh/timer races (P1)
 
@@ -113,6 +116,8 @@ final coordinator snapshot and freshness state.
   - A failed refresh retains the last verified snapshot; a boundary callback
     must not change its stale flag, `last_update_success`, or write-safety
     outcome.
+  - A timer event after a failed refresh re-projects through the shared
+    publication path without changing stale/unavailable semantics.
 
 ### Implementation for User Story 2
 
@@ -134,6 +139,12 @@ final coordinator snapshot and freshness state.
 the current accepted snapshot projected at the current time; stale data remains
 stale.
 
+**Phase gate before continuing**: Run
+`uv run pytest tests/ -x -q`,
+`uv run ruff check custom_components/ tests/ scripts/`,
+`uv run --group releasenotes mypy custom_components/ tests/ scripts/`, and
+`uv run pre-commit run --all-files`. All must pass before Phase 4.
+
 ## Phase 4: User Story 3 — Bound timer resources to entry lifecycle (P2)
 
 **Goal**: Keep one timer per coordinator, replace rather than accumulate it,
@@ -144,10 +155,12 @@ boundary, unload the entry, and fire callbacks that were already queued.
 
 ### Tests for User Story 3
 
-- [ ] T010 Extend `tests/test_coordinator.py` to verify repeated refreshes
-  cancel/replace the previous callback, no-candidate publication retains no
-  timer, a queued cancelled callback is a no-op, and shutdown/unload cancels
-  and invalidates the timer.
+- [ ] T010 Add failing timer lifecycle tests in `tests/test_coordinator.py`
+  for repeated refresh replacement, no-candidate cancellation, queued
+  cancelled callbacks, and direct `async_shutdown`. Add an integration test
+  in `tests/test_init.py` that schedules a boundary on the real reservations
+  coordinator, unloads its config entry through `async_unload_entry`, and
+  verifies the callback is cancelled and cannot publish afterward.
 
 ### Implementation for User Story 3
 
@@ -159,6 +172,12 @@ boundary, unload the entry, and fire callbacks that were already queued.
 
 **Checkpoint**: No timer or callback remains usable after coordinator
 shutdown/unload.
+
+**Phase gate before continuing**: Run
+`uv run pytest tests/ -x -q`,
+`uv run ruff check custom_components/ tests/ scripts/`,
+`uv run --group releasenotes mypy custom_components/ tests/ scripts/`, and
+`uv run pre-commit run --all-files`. All must pass before Phase 5.
 
 ## Phase 5: Documentation and delivery
 
