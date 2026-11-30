@@ -23,6 +23,10 @@ checked save of `bootstrap_pending=true`.
   `bootstrap_attempted=false`, writes remain refused even if an ordinary
   refresh stores the baseline and clears the unstored refusal. If no
   request was made, a later setup may safely retry preflight.
+- If Home Assistant is stopping and the preflight write would be
+  deferred to its final write, fail before calling the store so the
+  pending payload is not queued. The request remains unissued and a later
+  setup may safely retry.
 
 An entry that already has `bootstrap_pending=true` does not repeat the
 request after reload. An entry with `bootstrap_attempted=true` follows
@@ -57,24 +61,26 @@ after restart it requires the existing entry-reset repair.
 
 ## Write Authorization Contract
 
-On the configured v3 path, the identity write-refusal evaluation checks
-`bootstrap_attempted=false`, `bootstrap_pending`, and
-`bootstrap_incomplete` after existing baseline and evidence-state
-checks, but before current-code membership.
+The identity write-refusal evaluation checks durable evidence states
+after existing baseline and evidence-state checks, but before
+current-code membership:
 
-- An undecided v3 baseline (`bootstrap_attempted=false`) refuses all
-  reservation writes, even when no pending marker was stored.
-- Pending refuses all reservation writes and does not trigger a retry.
-- Incomplete refuses all reservation writes.
-- Neither state can be bypassed by a target's current code, a 012
+- Pending refuses all reservation writes on every route and does not
+  trigger a retry.
+- Incomplete refuses all reservation writes on every route.
+- Neither verdict can be bypassed by a target's current code, a 012
   recovery refresh, or a 014 by-ID lookup.
-- An ordinary refresh preserves `bootstrap_attempted=false` and cannot
-  open writes before a later safe setup retry.
+- A configured v3 route whose baseline has `bootstrap_attempted=false`
+  is also write-blocked before membership, including after an ordinary
+  refresh. This undecided-state refusal does not apply on legacy route.
+- Switching the configured route cannot bypass a stored pending or
+  incomplete verdict.
 - Existing refusal precedence remains unchanged for baseline absence,
   unstored data, unconfirmed continuity, ambiguity, and unavailable
   conflict-only evidence.
-- The legacy route and completed fresh-install verdict are not affected.
-- Neither state blocks read-only refresh or changes entity publication.
+- A completed fresh-install verdict is not affected.
+- These refusals do not block read-only refresh or change entity
+  publication.
 
 ## Repair Contract
 
@@ -87,6 +93,11 @@ checks, but before current-code membership.
 - A failed preflight that issued no request does not create a pending
   verdict, so the undecided v3 write barrier remains while a later setup
   can safely retry after storage is available.
+- A shutdown-deferred preflight save does not queue pending state; after
+  restart, the unattempted v3 barrier remains until a later setup safely
+  retries.
+- Pending or incomplete verdicts remain write-blocking if the route
+  changes to legacy.
 - A known completed outcome after a failed final-baseline save can be
   persisted by a later checked save under the existing unstored refusal.
 - Incomplete and abandoned-pending states use the existing explicit

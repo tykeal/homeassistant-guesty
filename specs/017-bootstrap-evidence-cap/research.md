@@ -74,16 +74,20 @@ evictions: timing may be unknown and dates may be edited.
 
 ### R2 — Persist a pending marker before the request
 
-Before spending the one-time legacy request, checked-save a pending
-marker in the identity baseline. If the save fails, do not issue the
+Before spending the one-time legacy request, immediately checked-save a
+pending marker in the identity baseline. Use a checked-save mode that
+fails before calling Home Assistant's `Store.async_save` if shutdown
+would defer the write; otherwise an unissued sweep could leave a pending
+payload queued for the final write. If the save fails, do not issue the
 request and do not adopt a pending verdict. The existing unstored guard
 blocks writes until a baseline is stored; even if a later refresh stores
 it and clears that refusal, the configured v3 path remains write-blocked
 while `bootstrap_attempted` is false. Since no request occurred, a later
 setup may safely try the preflight again. After the checked marker is
 stored and the request begins, a pending marker on reload means the
-outcome may have been lost; block writes and do not retry. The existing
-remove-and-re-add flow is the repair path for that uncertainty.
+outcome may have been lost; block writes on every route and do not retry.
+The existing remove-and-re-add flow is the repair path for that
+uncertainty.
 
 After an outcome is known, persist any associated conflict-only evidence
 first and then checked-save the final baseline, clearing pending only in
@@ -149,14 +153,29 @@ When the configured route is v3 and a usable baseline still has
 `bootstrap_attempted=false`, refuse writes before current-code
 membership, recovery refresh, or by-ID lookup. Preserve this condition
 through ordinary refreshes. The fresh-install path already records a
-completed verdict, while legacy-route entries are outside this barrier.
-A failed preflight issues no request and leaves no pending marker, so a
-later setup can retry safely; an unresolved persisted pending marker
-still cannot be retried.
+completed verdict, while an undecided baseline does not block writes
+when the configured route is legacy. A pending or incomplete verdict,
+however, blocks writes across all routes, so switching to legacy cannot
+bypass established evidence. A failed preflight issues no request and
+leaves no pending marker, so a later setup can retry safely; an
+unresolved persisted pending marker still cannot be retried.
 
 **Why**: A successful ordinary refresh can clear `_unstored` after a
 preflight save failure. Without this independent undecided-state check,
 writes could proceed before the only permitted sweep is retried.
+
+### R7 — Do not queue an unissued preflight marker at shutdown
+
+The preflight pending save must fail before invoking Home Assistant's
+store when the store would defer its write to shutdown. No pending
+payload is queued and no legacy request is issued; a later setup can
+safely retry because the sweep never began. Validate restart after the
+shutdown/final-write path without an intervening refresh.
+
+**Why**: The normal checked-save helper reports deferred persistence as
+an error after scheduling the final write. Reusing that behavior for
+preflight could leave durable pending evidence for a request that was
+never made.
 
 ## Alternatives Rejected
 
@@ -190,3 +209,5 @@ writes could proceed before the only permitted sweep is retried.
 - A configured v3 path with `bootstrap_attempted=false` blocks writes
   until the bootstrap is decided, even if refresh storage succeeds after
   a failed preflight. Legacy-route behavior is unchanged.
+- Pending and incomplete verdicts block every write even if the entry's
+  configured route changes to legacy.

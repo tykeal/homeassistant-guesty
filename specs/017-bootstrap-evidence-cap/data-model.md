@@ -34,10 +34,11 @@ must fail closed rather than silently defaulting to a writable state.
 
 1. A v3 upgrade requiring the legacy sweep checked-saves
    `bootstrap_pending=true` before making the request. If that save fails,
-   no request is made and no pending verdict is adopted. The configured
-   v3 path remains write-blocked while `bootstrap_attempted=false`,
-   including after an ordinary refresh stores the baseline and clears
-   the unstored refusal. A later setup may safely retry preflight.
+   including because shutdown would defer the write, no request is made
+   and no pending payload is queued or adopted. The configured v3 path
+   remains write-blocked while `bootstrap_attempted=false`, including
+   after an ordinary refresh stores the baseline and clears the unstored
+   refusal. A later setup may safely retry preflight.
 2. A completed sweep with at most 5,000 verified pairs persists its
    associated evidence and then checked-saves the completed baseline with
    `bootstrap_attempted=true`, `bootstrap_pending=false`, and
@@ -85,11 +86,12 @@ semantics. The new overflow fields do not alter the feature 015 watermark.
 
 ## Write Authorization
 
-On the configured v3 path, `bootstrap_attempted=false`,
-`bootstrap_pending`, and `bootstrap_incomplete` are write refusals.
-They are checked after the existing baseline/evidence checks and before
-current-code membership, so neither 012 recovery nor 014 by-ID reads can
-bypass them. A completed fresh-install verdict has
-`bootstrap_attempted=true`; the undecided barrier does not apply to a
-legacy route. These states do not change read-only refresh or entity
-data publication.
+`bootstrap_pending` and `bootstrap_incomplete` are durable write
+refusals on every route. They are checked after the existing
+baseline/evidence checks and before current-code membership, so neither
+012 recovery nor 014 by-ID reads can bypass them. Separately, a
+configured v3 route with `bootstrap_attempted=false` is write-blocked
+before membership; this undecided-state refusal does not apply on the
+legacy route. Changing routes cannot bypass a stored pending or
+incomplete verdict. These states do not change read-only refresh or
+entity data publication.

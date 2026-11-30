@@ -27,6 +27,9 @@ The focused cases must cover:
   incomplete; writes remain refused while `bootstrap_attempted=false`,
   including after refresh clears the unstored refusal, and a later setup
   may retry;
+- preflight attempted while Home Assistant is stopping fails before
+  queuing a pending payload; restart after the final-write path, without
+  an intervening refresh, remains undecided and permits a later retry;
 - interrupted sweeps and result-save failures remain write-blocked
   after reload and do not retry the legacy request;
 - conflict-only evidence-save failure leaves pending set and does not
@@ -38,7 +41,11 @@ The focused cases must cover:
 - completed at-cap and over-cap outcomes clear pending only after all
   related storage succeeds, with overflow still refusing writes;
 - writes are refused before 012 recovery and 014 by-ID retrieval while
-  bootstrap is undecided on the v3 path, pending, or incomplete;
+  bootstrap is undecided on the configured v3 path, pending, or
+  incomplete;
+- pending and incomplete write refusals persist if the configured route
+  changes to legacy, while an undecided baseline on a legacy route is
+  not blocked by the v3-only barrier;
 - normal refresh does not clear the undecided, pending, or incomplete
   write barrier;
 - fresh-install, failed, ambiguous, and at-cap behavior remains

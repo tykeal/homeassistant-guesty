@@ -16,9 +16,10 @@ suffix as complete. Count verified identity pairs before processing any
 sweep evidence. Persist a checked pending marker before the legacy
 request, reject over-cap results as a whole, and clear pending only in a
 checked final baseline save after all associated evidence is durable.
-Undecided, pending, and incomplete v3 bootstrap states refuse all writes
-before recovery or by-ID fallback can run; ordinary read-only refresh and
-feature 015 behavior remain unchanged.
+An undecided v3 bootstrap blocks writes on the configured v3 route;
+pending and incomplete verdicts block writes across every route. These
+refusals precede recovery or by-ID fallback; ordinary read-only refresh
+and feature 015 behavior remain unchanged.
 
 ## Technical Context
 
@@ -65,13 +66,16 @@ checked store, write-refusal family, and entry-reset repair lifecycle.
    `async_record_bootstrap`, first derive the verified code mapping and
    count its distinct pairs.
 2. Before `async_bootstrap_identity` calls the legacy source, ask the
-   guard to checked-save a baseline with `bootstrap_pending=True`.
-   Failure sets the existing unstored refusal, does not adopt a pending
-   verdict, and suppresses the API call. A configured v3 path with
+   guard to immediately checked-save a baseline with
+   `bootstrap_pending=True`. Use a checked-save mode that fails before
+   calling Home Assistant's `Store.async_save` if shutdown would defer
+   the write; it must not queue a pending payload for the final write.
+   Any preflight-save failure suppresses the API call and does not adopt
+   a pending verdict. A configured v3 path with
    `bootstrap_attempted=False` remains write-blocked before membership,
    even if an ordinary refresh later stores the baseline and clears the
-   unstored refusal. Since the request did not occur, a later setup may
-   safely retry preflight.
+   unstored refusal. Since no request occurred, a later setup may safely
+   retry preflight.
 3. On a successful response at or below the cap, retain existing sweep
    processing. Checked-save conflict-only evidence first, then checked
    save the final baseline with pending cleared. If evidence persistence
@@ -91,8 +95,8 @@ checked store, write-refusal family, and entry-reset repair lifecycle.
    adopt the bootstrap map or hints.
 6. Make `async_record_refresh` preserve all bootstrap state. In
    `classify_write_refusal`, refuse a configured v3 path whose baseline
-   has `bootstrap_attempted=False`, as well as pending and incomplete
-   states, before membership.
+   has `bootstrap_attempted=False` before membership. Pending and
+   incomplete verdicts refuse every route before membership.
 7. Migrate identity storage minor 3 to 4 while preserving the 015
    watermark and defaulting new fields false for earlier payloads.
 
@@ -102,10 +106,10 @@ checked store, write-refusal family, and entry-reset repair lifecycle.
   conflict checks govern writes.
 - **Over cap, fully stored**: pending clears, incomplete remains; every
   reservation write is refused. Entry reset is required.
-- **Pending after interruption/restart**: every write is refused; the
-  legacy sweep is not retried. Entry reset is required when the outcome
-  is unknown. A known completed outcome may be stored later under the
-  existing unstored refusal without repeating the sweep.
+- **Pending after interruption/restart**: every write on every route is
+  refused; the legacy sweep is not retried. Entry reset is required when
+  the outcome is unknown. A known completed outcome may be stored later
+  under the existing unstored refusal without repeating the sweep.
 - **Preflight save failure**: no legacy request and no pending verdict
   is adopted. Writes remain refused while a configured v3 baseline has
   `bootstrap_attempted=False`, including after refresh clears the
@@ -124,9 +128,10 @@ checked store, write-refusal family, and entry-reset repair lifecycle.
 - **Refreshes and entities**: existing read-only publication and stale
   handling remain unchanged; refreshes preserve pending/incomplete flags.
 - **Undecided v3 bootstrap**: while the configured route is v3 and a
-  usable baseline has `bootstrap_attempted=False`, all writes remain
-  refused before current-code membership. Legacy-route writes and the
-  completed fresh-install verdict are unaffected.
+  usable baseline has `bootstrap_attempted=False`, writes on that route
+  remain refused before current-code membership. Legacy-route writes
+  remain available unless a pending or incomplete verdict exists. The
+  completed fresh-install verdict is unaffected.
 
 ## Project Structure
 
