@@ -154,7 +154,7 @@ entity refresh behavior are unchanged.
 - [x] T010 Add a Reno note under `releasenotes/notes/` describing the
   fail-closed overflow behavior. Commit it separately from code and
   tests.
-- [ ] T011 Verify all applicable spec scenarios, CI checks, review
+- [x] T011 Verify all applicable spec scenarios, CI checks, review
   threads, and pushed commit signatures on the implementation PR. Flip
   only completed task checkboxes in this file and commit those
   checkbox-only changes separately.
