@@ -13,6 +13,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Collection, Iterator
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
@@ -1052,7 +1053,15 @@ class TestCoordinatorIdentityGuard:
             make_fetch_result([_reservation("res-1", CODE_A)]),
             reservations_api=RESERVATIONS_API_LEGACY,
         )
-        await _make_coordinator(hass, entry, legacy_client).async_refresh()
+        legacy_coordinator = _make_coordinator(hass, entry, legacy_client)
+        await legacy_coordinator.async_refresh()
+        assert legacy_coordinator.identity.baseline is not None
+        await legacy_coordinator.identity.async_store(
+            replace(
+                legacy_coordinator.identity.baseline,
+                bootstrap_attempted=True,
+            ),
+        )
         hass.config_entries.async_update_entry(
             entry,
             options={CONF_RESERVATIONS_API: RESERVATIONS_API_V3},
@@ -1272,7 +1281,11 @@ class TestIdentityReviewHardening:
         hass: HomeAssistant,
     ) -> None:
         """A baseline that never reached storage is not trusted."""
-        guard = ReservationIdentityGuard(hass, "entry-unstored")
+        guard = ReservationIdentityGuard(
+            hass,
+            "entry-unstored",
+            reservations_path=lambda: RESERVATIONS_API_LEGACY,
+        )
         await guard.async_load()
         await guard.async_record_refresh(
             path=RESERVATIONS_API_LEGACY,
@@ -1489,6 +1502,7 @@ class TestIdentityReviewHardening:
             IdentityBaseline(
                 path=RESERVATIONS_API_V3,
                 continuity=CONTINUITY_VERIFIED,
+                bootstrap_attempted=True,
                 codes={CODE_B: "res-2"},
                 legacy_codes={CODE_A: "res-1"},
             ),
@@ -2109,14 +2123,20 @@ class TestBootstrapSweep:
                 codes={CODE_B: "shared-2"},
             ),
         )
+        original_save = guard._store.async_save
+        save_count = 0
+
+        async def _fail_final_save(data: dict[str, Any]) -> None:
+            """Allow preflight and fail the final verdict save."""
+            nonlocal save_count
+            save_count += 1
+            if save_count == 2:
+                raise OSError("disk full")
+            await original_save(data)
 
         with (
             _legacy_sweep([_reservation("legacy-1", CODE_A)]),
-            patch.object(
-                guard._store,
-                "async_save",
-                side_effect=OSError("disk full"),
-            ),
+            patch.object(guard._store, "async_save", _fail_final_save),
         ):
             await async_bootstrap_identity(
                 hass,
@@ -2208,7 +2228,7 @@ class TestBootstrapSweep:
             )
 
         assert result.reason == BOOTSTRAP_SWEPT
-        assert order == ["evidence", "identity"]
+        assert order == ["identity", "evidence", "identity"]
         baseline = guard.baseline
         assert baseline is not None
         assert baseline.bootstrap_codes == {CODE_A: "legacy-1"}
@@ -2248,6 +2268,504 @@ class TestBootstrapSweep:
         assert result.reason == BOOTSTRAP_UNAVAILABLE
         assert client._request.await_count == 1
         assert guard.write_refusal("legacy-1") is not None
+
+
+class TestBootstrapEvidenceCap:
+    """Only complete and durable bootstrap evidence may authorize writes."""
+
+    @pytest.mark.parametrize("state", ["pending", "incomplete"])
+    async def test_readding_repairs_with_a_fresh_install(
+        self,
+        hass: HomeAssistant,
+        state: str,
+    ) -> None:
+        """A new entry does not inherit unresolved evidence or sweep."""
+        old_entry = _make_entry(entry_id=f"entry-old-{state}")
+        old_entry.add_to_hass(hass)
+        old_guard = ReservationIdentityGuard(hass, old_entry.entry_id)
+        await old_guard.async_load()
+        await old_guard.async_store(
+            IdentityBaseline(
+                path=RESERVATIONS_API_V3,
+                continuity=CONTINUITY_VERIFIED,
+                codes={CODE_A: "res-1"},
+                bootstrap_attempted=state == "incomplete",
+                bootstrap_pending=state == "pending",
+                bootstrap_incomplete=state == "incomplete",
+            ),
+        )
+        assert old_guard.write_refusal("res-1") is not None
+
+        new_entry = _make_entry(entry_id=f"entry-new-{state}")
+        new_entry.add_to_hass(hass)
+        new_guard = ReservationIdentityGuard(hass, new_entry.entry_id)
+        with _legacy_sweep([_reservation("legacy-1", CODE_A)]) as fetch:
+            result = await async_bootstrap_identity(
+                hass,
+                new_entry,
+                guard=new_guard,
+                api_client=_api_client(),
+            )
+
+        assert result.reason == BOOTSTRAP_FRESH_INSTALL
+        assert fetch.await_count == 0
+        assert old_guard.write_refusal("res-1") is not None
+
+        reservation = _reservation("new-reservation", "NEW-CODE")
+        await new_guard.async_record_refresh(
+            path=RESERVATIONS_API_V3,
+            reservations=[reservation],
+            published={},
+            comparison=new_guard.compare([reservation], RESERVATIONS_API_V3),
+            updated="2026-01-01T00:00:00+00:00",
+        )
+        assert new_guard.write_refusal("new-reservation") is None
+
+    async def test_exact_cap_pairs_survive_reload(
+        self,
+        hass: HomeAssistant,
+        hass_storage: dict[str, Any],
+    ) -> None:
+        """A complete sweep at the cap remains usable after restart."""
+        entry = _make_entry(entry_id="entry-bootstrap-exact-cap")
+        entry.add_to_hass(hass)
+        _register_reservation_entity(hass, entry)
+        reservations = [
+            _reservation(f"legacy-{index}", f"CAP-CODE-{index}")
+            for index in range(MAX_BASELINE_CODES)
+        ]
+        reservations.extend(
+            _reservation(f"legacy-no-code-{index}") for index in range(100)
+        )
+        guard = ReservationIdentityGuard(hass, entry.entry_id)
+
+        with _legacy_sweep(reservations):
+            result = await async_bootstrap_identity(
+                hass,
+                entry,
+                guard=guard,
+                api_client=_api_client(),
+            )
+
+        assert result.reason == BOOTSTRAP_SWEPT
+        baseline = guard.baseline
+        assert baseline is not None
+        assert baseline.bootstrap_attempted is True
+        assert baseline.bootstrap_codes is not None
+        assert len(baseline.bootstrap_codes) == MAX_BASELINE_CODES
+        assert baseline.bootstrap_codes == {
+            f"CAP-CODE-{index}": f"legacy-{index}"
+            for index in range(MAX_BASELINE_CODES)
+        }
+        stored = hass_storage[storage_key(entry.entry_id)]["data"]
+        assert stored["bootstrap_pending"] is False
+        assert stored["bootstrap_incomplete"] is False
+
+        restarted = ReservationIdentityGuard(hass, entry.entry_id)
+        await restarted.async_load()
+        assert restarted.baseline is not None
+        assert restarted.baseline.bootstrap_attempted is True
+        assert restarted.baseline.bootstrap_pending is False
+        assert restarted.baseline.bootstrap_incomplete is False
+        assert restarted.baseline.bootstrap_codes == baseline.bootstrap_codes
+
+    @pytest.mark.parametrize("reverse", [False, True])
+    async def test_over_cap_discards_every_sweep_evidence(
+        self,
+        hass: HomeAssistant,
+        hass_storage: dict[str, Any],
+        reverse: bool,
+    ) -> None:
+        """An oversized response is incomplete rather than a bounded suffix."""
+        entry = _make_entry(
+            entry_id=f"entry-bootstrap-over-cap-{int(reverse)}",
+        )
+        entry.add_to_hass(hass)
+        _register_reservation_entity(hass, entry)
+        guard = ReservationIdentityGuard(hass, entry.entry_id)
+        await guard.async_load()
+        await guard.async_store(
+            IdentityBaseline(
+                path=RESERVATIONS_API_LEGACY,
+                continuity=CONTINUITY_VERIFIED,
+                codes={"CURRENT-CODE": "current-reservation"},
+            ),
+        )
+        reservations = [
+            _reservation(f"legacy-{index}", f"OVER-CAP-CODE-{index}")
+            for index in range(MAX_BASELINE_CODES + 1)
+        ]
+        if reverse:
+            reservations.reverse()
+
+        with _legacy_sweep(
+            reservations,
+            rejected_ids=("rejected-1",),
+            rejected_codes=(RejectedCode("rejected-1", "REJECTED-CODE"),),
+            rejected_check_out_bounds={"rejected-1": "2026-01-01"},
+        ) as fetch:
+            result = await async_bootstrap_identity(
+                hass,
+                entry,
+                guard=guard,
+                api_client=_api_client(),
+            )
+
+        assert fetch.await_count == 1
+        assert result.reason == "incomplete"
+        baseline = guard.baseline
+        assert baseline is not None
+        assert baseline.bootstrap_attempted is True
+        assert baseline.bootstrap_pending is False
+        assert baseline.bootstrap_incomplete is True
+        assert not (baseline.bootstrap_codes or {})
+        assert "legacy-0" not in baseline.candidates
+        assert "legacy-5000" not in baseline.candidates
+        assert conflict_evidence_storage_key(entry.entry_id) not in hass_storage
+
+        current = _reservation("current-reservation", "CURRENT-CODE")
+        await guard.async_record_refresh(
+            path=RESERVATIONS_API_V3,
+            reservations=[current],
+            published={},
+            comparison=guard.compare([current], RESERVATIONS_API_V3),
+            updated="2026-01-01T00:00:00+00:00",
+        )
+        refusal = guard.classify_write_refusal("not-current")
+        assert refusal is not None
+        assert refusal.missing_current_code is False
+        assert "incomplete" in refusal.message.lower()
+        stored = hass_storage[storage_key(entry.entry_id)]["data"]
+        assert stored["bootstrap_pending"] is False
+        assert stored["bootstrap_incomplete"] is True
+
+        restarted = ReservationIdentityGuard(hass, entry.entry_id)
+        await restarted.async_load()
+        assert restarted.baseline is not None
+        assert restarted.baseline.bootstrap_incomplete is True
+        await restarted.async_record_refresh(
+            path=RESERVATIONS_API_V3,
+            reservations=[current],
+            published={},
+            comparison=restarted.compare([current], RESERVATIONS_API_V3),
+            updated="2026-01-02T00:00:00+00:00",
+        )
+        restarted_refusal = restarted.write_refusal("not-current")
+        assert restarted_refusal is not None
+        assert "incomplete" in restarted_refusal.lower()
+        with _legacy_sweep(reservations) as retry:
+            repeated = await async_bootstrap_identity(
+                hass,
+                entry,
+                guard=restarted,
+                api_client=_api_client(),
+            )
+        assert retry.await_count == 0
+        assert repeated.reason == "incomplete"
+
+    async def test_pending_marker_is_stored_before_legacy_request(
+        self,
+        hass: HomeAssistant,
+        hass_storage: dict[str, Any],
+    ) -> None:
+        """The one permitted request starts only after durable preflight."""
+        entry = _make_entry(entry_id="entry-bootstrap-pending-order")
+        entry.add_to_hass(hass)
+        _register_reservation_entity(hass, entry)
+        guard = ReservationIdentityGuard(hass, entry.entry_id)
+        key = storage_key(entry.entry_id)
+        result_reservations = [_reservation("legacy-1", CODE_A)]
+
+        with _legacy_sweep(result_reservations) as fetch:
+
+            async def _assert_pending_before_fetch(*args: Any, **kwargs: Any) -> Any:
+                """Assert that preflight reached storage before the request."""
+                assert hass_storage[key]["data"]["bootstrap_pending"] is True
+                assert hass_storage[key]["data"]["bootstrap_attempted"] is False
+                return make_fetch_result(result_reservations)
+
+            fetch.side_effect = _assert_pending_before_fetch
+            result = await async_bootstrap_identity(
+                hass,
+                entry,
+                guard=guard,
+                api_client=_api_client(),
+            )
+
+        assert result.reason == BOOTSTRAP_SWEPT
+        assert fetch.await_count == 1
+        assert hass_storage[key]["data"]["bootstrap_pending"] is False
+
+    async def test_failed_preflight_suppresses_request_and_refresh_stays_closed(
+        self,
+        hass: HomeAssistant,
+    ) -> None:
+        """A later refresh cannot clear the undecided-v3 write barrier."""
+        entry = _make_entry(entry_id="entry-bootstrap-preflight-failed")
+        entry.add_to_hass(hass)
+        _register_reservation_entity(hass, entry)
+        route = {"path": RESERVATIONS_API_V3}
+        guard = ReservationIdentityGuard(
+            hass,
+            entry.entry_id,
+            reservations_path=lambda: route["path"],
+        )
+        await guard.async_load()
+        await guard.async_store(
+            IdentityBaseline(
+                path=RESERVATIONS_API_LEGACY,
+                continuity=CONTINUITY_VERIFIED,
+                codes={CODE_A: "legacy-1"},
+            ),
+        )
+
+        with (
+            _legacy_sweep([_reservation("legacy-1", CODE_A)]) as fetch,
+            patch.object(
+                guard._store,
+                "async_save",
+                side_effect=OSError("disk full"),
+            ),
+        ):
+            await async_bootstrap_identity(
+                hass,
+                entry,
+                guard=guard,
+                api_client=_api_client(),
+            )
+
+        assert fetch.await_count == 0
+        assert guard.baseline is not None
+        assert guard.baseline.bootstrap_attempted is False
+        assert guard.baseline.bootstrap_pending is False
+        assert guard.write_refusal("legacy-1") == REFUSAL_UNSTORED
+
+        stored = await guard.async_record_refresh(
+            path=RESERVATIONS_API_V3,
+            reservations=[_reservation("legacy-1", CODE_A)],
+            published={},
+            comparison=IdentityComparison(),
+            updated="2026-01-01T00:00:00+00:00",
+        )
+
+        assert stored is True
+        assert guard.baseline is not None
+        assert guard.baseline.bootstrap_attempted is False
+        refusal = guard.classify_write_refusal("legacy-1")
+        assert refusal is not None
+        assert "bootstrap" in refusal.message.lower()
+        assert refusal.missing_current_code is False
+
+        route["path"] = RESERVATIONS_API_LEGACY
+        assert guard.write_refusal("legacy-1") is None
+
+        retry_guard = ReservationIdentityGuard(
+            hass,
+            entry.entry_id,
+            reservations_path=lambda: route["path"],
+        )
+        await retry_guard.async_load()
+        with _legacy_sweep([_reservation("legacy-1", CODE_A)]) as retry:
+            retried = await async_bootstrap_identity(
+                hass,
+                entry,
+                guard=retry_guard,
+                api_client=_api_client(),
+            )
+        assert retry.await_count == 1
+        assert retried.reason == BOOTSTRAP_SWEPT
+
+    async def test_shutdown_preflight_does_not_queue_pending_marker(
+        self,
+        hass: HomeAssistant,
+        hass_storage: dict[str, Any],
+    ) -> None:
+        """The final shutdown write cannot persist an unissued marker."""
+        entry = _make_entry(entry_id="entry-bootstrap-shutdown")
+        entry.add_to_hass(hass)
+        _register_reservation_entity(hass, entry)
+        guard = ReservationIdentityGuard(hass, entry.entry_id)
+        await guard.async_load()
+        await guard.async_store(
+            IdentityBaseline(
+                path=RESERVATIONS_API_LEGACY,
+                continuity=CONTINUITY_VERIFIED,
+                codes={CODE_A: "legacy-1"},
+            ),
+        )
+        key = storage_key(entry.entry_id)
+        before = hass_storage[key]["data"].copy()
+
+        with _legacy_sweep([_reservation("legacy-1", CODE_A)]) as fetch:
+            hass.set_state(CoreState.stopping)
+            try:
+                await async_bootstrap_identity(
+                    hass,
+                    entry,
+                    guard=guard,
+                    api_client=_api_client(),
+                )
+            finally:
+                hass.set_state(CoreState.running)
+
+        assert fetch.await_count == 0
+        assert hass_storage[key]["data"] == before
+        await guard._store._async_handle_write_data()
+        assert hass_storage[key]["data"] == before
+
+        restarted = ReservationIdentityGuard(hass, entry.entry_id)
+        await restarted.async_load()
+        assert restarted.baseline is not None
+        assert restarted.baseline.bootstrap_attempted is False
+        assert restarted.baseline.bootstrap_pending is False
+        with _legacy_sweep([_reservation("legacy-1", CODE_A)]) as retry:
+            retried = await async_bootstrap_identity(
+                hass,
+                entry,
+                guard=restarted,
+                api_client=_api_client(),
+            )
+        assert retry.await_count == 1
+        assert retried.reason == BOOTSTRAP_SWEPT
+
+    async def test_conflict_evidence_save_failure_keeps_pending_and_unadopted(
+        self,
+        hass: HomeAssistant,
+    ) -> None:
+        """A rejected-pair save failure does not adopt sweep evidence."""
+        entry = _make_entry(entry_id="entry-bootstrap-evidence-failed")
+        entry.add_to_hass(hass)
+        _register_reservation_entity(hass, entry)
+        guard = ReservationIdentityGuard(hass, entry.entry_id)
+        reservations = [_reservation("legacy-1", CODE_A)]
+        evidence_states: list[tuple[int, bool]] = []
+
+        def _track_evidence_state() -> None:
+            """Record evidence count and capacity notifications."""
+            evidence_states.append(
+                (guard.conflict_evidence.count, guard.conflict_evidence.near_capacity)
+            )
+
+        guard.conflict_evidence.add_listener(_track_evidence_state)
+        with (
+            patch("custom_components.guesty.identity._NEAR_CAPACITY_SET", 1),
+            _legacy_sweep(
+                reservations,
+                rejected_ids=("rejected-1",),
+                rejected_codes=(RejectedCode("rejected-1", CODE_B),),
+                rejected_check_out_bounds={"rejected-1": "2026-01-01"},
+            ) as fetch,
+            patch.object(
+                guard.conflict_evidence._store,
+                "async_save",
+                side_effect=OSError("disk full"),
+            ),
+        ):
+            result = await async_bootstrap_identity(
+                hass,
+                entry,
+                guard=guard,
+                api_client=_api_client(),
+            )
+
+        assert fetch.await_count == 1
+        assert result.reason == "pending"
+        assert (1, True) in evidence_states
+        assert (0, False) in evidence_states
+        baseline = guard.baseline
+        assert baseline is not None
+        assert baseline.bootstrap_attempted is False
+        assert baseline.bootstrap_pending is True
+        assert not (baseline.bootstrap_codes or {})
+        assert "legacy-1" not in baseline.candidates
+        assert guard.write_refusal("legacy-1") is not None
+
+        restarted = ReservationIdentityGuard(hass, entry.entry_id)
+        await restarted.async_load()
+        with _legacy_sweep(reservations) as retry:
+            result = await async_bootstrap_identity(
+                hass,
+                entry,
+                guard=restarted,
+                api_client=_api_client(),
+            )
+        assert retry.await_count == 0
+        assert result.reason == "pending"
+
+    async def test_final_baseline_failure_recovers_without_repeating_sweep(
+        self,
+        hass: HomeAssistant,
+    ) -> None:
+        """A later checked refresh stores the known outcome, not a retry."""
+        entry = _make_entry(entry_id="entry-bootstrap-final-save-failed")
+        entry.add_to_hass(hass)
+        _register_reservation_entity(hass, entry)
+        guard = ReservationIdentityGuard(hass, entry.entry_id)
+        await guard.async_load()
+        await guard.async_store(
+            IdentityBaseline(
+                path=RESERVATIONS_API_LEGACY,
+                continuity=CONTINUITY_VERIFIED,
+                codes={CODE_A: "legacy-1"},
+            ),
+        )
+        original_save = guard._store.async_save
+        save_count = 0
+
+        async def _fail_final_save(data: dict[str, Any]) -> None:
+            """Fail only the baseline write after preflight."""
+            nonlocal save_count
+            save_count += 1
+            if save_count == 2:
+                raise OSError("disk full")
+            await original_save(data)
+
+        reservations = [_reservation("legacy-1", CODE_A)]
+        with (
+            _legacy_sweep(reservations) as fetch,
+            patch.object(guard._store, "async_save", _fail_final_save),
+        ):
+            await async_bootstrap_identity(
+                hass,
+                entry,
+                guard=guard,
+                api_client=_api_client(),
+            )
+
+        assert fetch.await_count == 1
+        assert save_count == 2
+        assert guard.baseline is not None
+        assert guard.baseline.bootstrap_attempted is True
+        assert guard.baseline.bootstrap_pending is False
+        assert guard.write_refusal("legacy-1") == REFUSAL_UNSTORED
+
+        restarted = ReservationIdentityGuard(hass, entry.entry_id)
+        await restarted.async_load()
+        assert restarted.baseline is not None
+        assert restarted.baseline.bootstrap_attempted is False
+        assert restarted.baseline.bootstrap_pending is True
+        with _legacy_sweep(reservations) as retry:
+            retry_result = await async_bootstrap_identity(
+                hass,
+                entry,
+                guard=restarted,
+                api_client=_api_client(),
+            )
+        assert retry.await_count == 0
+        assert retry_result.reason == "pending"
+
+        stored = await guard.async_record_refresh(
+            path=RESERVATIONS_API_V3,
+            reservations=reservations,
+            published={},
+            comparison=IdentityComparison(),
+            updated="2026-01-01T00:00:00+00:00",
+        )
+        assert stored is True
+        assert guard.baseline is not None
+        assert guard.baseline.bootstrap_attempted is True
+        assert guard.baseline.bootstrap_pending is False
+        assert fetch.await_count == 1
 
 
 class TestContinuityNotice:
@@ -2997,6 +3515,10 @@ async def _ready_guard(
     guard = ReservationIdentityGuard(hass, entry_id, past_days=lambda: past_days)
     await guard.async_load()
     assert await _accept(guard, [_reservation("res-1", CODE_A)], past_days=past_days)
+    assert guard.baseline is not None
+    await guard.async_store(
+        replace(guard.baseline, bootstrap_attempted=True),
+    )
     return guard
 
 
@@ -3754,15 +4276,15 @@ class TestConflictOnlyEvidenceStore:
 
 
 class TestIdentityStoreMigration:
-    """The identity store's minor-version 2 revalidation (T017)."""
+    """The identity store's minor-version 4 bootstrap markers."""
 
-    async def test_store_is_version_one_minor_three(self, hass: HomeAssistant) -> None:
+    async def test_store_is_version_one_minor_four(self, hass: HomeAssistant) -> None:
         """The identity store migrates through ``_IdentityStore``."""
         guard = ReservationIdentityGuard(hass, "entry-minor")
 
         assert isinstance(guard._store, _IdentityStore)
         assert guard._store.version == STORAGE_VERSION == 1
-        assert guard._store.minor_version == IDENTITY_STORAGE_MINOR_VERSION == 3
+        assert guard._store.minor_version == IDENTITY_STORAGE_MINOR_VERSION == 4
 
     async def test_migrate_func_sets_revalidation_pending(
         self, hass: HomeAssistant
@@ -3774,7 +4296,40 @@ class TestIdentityStoreMigration:
             1, 1, {"path": RESERVATIONS_API_V3}
         )
 
-        assert migrated == {"path": RESERVATIONS_API_V3, "revalidation_pending": True}
+        assert migrated == {
+            "path": RESERVATIONS_API_V3,
+            "revalidation_pending": True,
+            "bootstrap_pending": False,
+            "bootstrap_incomplete": False,
+        }
+
+    @pytest.mark.parametrize(
+        "markers",
+        [
+            {"bootstrap_attempted": 1},
+            {"bootstrap_pending": "true"},
+            {"bootstrap_incomplete": 0},
+            {"bootstrap_pending": True, "bootstrap_attempted": True},
+            {"bootstrap_incomplete": True, "bootstrap_attempted": False},
+            {
+                "bootstrap_pending": True,
+                "bootstrap_incomplete": True,
+                "bootstrap_attempted": False,
+            },
+        ],
+    )
+    def test_invalid_bootstrap_markers_fail_closed(
+        self, markers: dict[str, Any]
+    ) -> None:
+        """Unreadable marker values and combinations invalidate the baseline."""
+        with pytest.raises(ValueError, match="bootstrap verdict"):
+            IdentityBaseline.from_dict(
+                {
+                    "path": RESERVATIONS_API_V3,
+                    "continuity": CONTINUITY_VERIFIED,
+                    **markers,
+                }
+            )
 
     async def test_minor_one_payload_downgrades_every_known_hint(
         self, hass: HomeAssistant, hass_storage: dict[str, Any]
@@ -3808,7 +4363,7 @@ class TestIdentityStoreMigration:
         assert hint.timing_status == "unknown"
         assert hint.check_out is None
         assert hint.observed_at == "2026-01-01T00:00:00+00:00"
-        assert hass_storage[storage_key("entry-upgrade-hints")]["minor_version"] == 3
+        assert hass_storage[storage_key("entry-upgrade-hints")]["minor_version"] == 4
         assert guard.write_refusal("res-1") == REFUSAL_REVALIDATING
 
     async def test_out_of_range_hint_instants_fail_closed(
@@ -4586,6 +5141,10 @@ class TestEvidenceWriteRefusals:
         # A legacy baseline first, so the v3 refreshes confirm
         # continuity; only a v3-search pair ages out (feature 015).
         await _accept(guard, [_reservation("res-1", CODE_A)], past_days=30)
+        assert guard.baseline is not None
+        await guard.async_store(
+            replace(guard.baseline, bootstrap_attempted=True),
+        )
         await _accept(
             guard,
             [_reservation("res-1", CODE_A)],
@@ -5287,13 +5846,13 @@ class TestUpgradeWatermarkMigration:
         assert guard.upgrade_watermark is None
         assert hass_storage[key]["data"].get("upgrade_watermark") is None
 
-    async def test_storage_rewritten_as_minor_three(
+    async def test_storage_rewritten_as_minor_four(
         self,
         hass: HomeAssistant,
         hass_storage: dict[str, Any],
         freezer: FrozenDateTimeFactory,
     ) -> None:
-        """The migrated watermark is stored as minor 3."""
+        """The migrated watermark is stored as minor 4."""
         freezer.move_to(_MIGRATE_NOW)
         guard = await _watermark_guard(
             hass,
@@ -5305,11 +5864,34 @@ class TestUpgradeWatermarkMigration:
         )
 
         stored = hass_storage[storage_key("entry-wm-rewrite")]
-        assert stored["minor_version"] == 3
+        assert stored["minor_version"] == 4
         assert stored["data"]["upgrade_watermark"] == "2026-06-03T12:00:00+00:00"
         assert guard.write_refusal("res-1") == REFUSAL_UPGRADE_WATERMARK.format(
             reservation_id="res-1"
         )
+
+    async def test_minor_three_watermark_is_preserved(
+        self,
+        hass: HomeAssistant,
+        hass_storage: dict[str, Any],
+    ) -> None:
+        """The bootstrap-marker migration cannot move feature 015's floor."""
+        watermark = datetime(2026, 6, 2, 12, tzinfo=UTC)
+        key = storage_key("entry-wm-preserved")
+        _preset(
+            hass_storage,
+            key,
+            _watermark_payload(watermark=watermark, bootstrap_codes={CODE_B: "old-1"}),
+            minor_version=3,
+        )
+
+        guard = ReservationIdentityGuard(hass, "entry-wm-preserved")
+        await guard.async_load()
+
+        assert guard.baseline is not None
+        assert guard.baseline.upgrade_watermark == watermark.isoformat()
+        assert hass_storage[key]["minor_version"] == 4
+        assert hass_storage[key]["data"]["upgrade_watermark"] == watermark.isoformat()
 
     async def test_restart_keeps_same_watermark(
         self,
