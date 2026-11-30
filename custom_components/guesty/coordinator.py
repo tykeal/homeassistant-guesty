@@ -2527,6 +2527,7 @@ def _next_checkout_boundary(
         The earliest future UTC boundary, or None when none is known.
     """
     records = tuple(reservations)
+    resolved_records = _resolve_v3_timing(records, timing_listings, zones)
     publication = _publish_reservations(
         records,
         now=now,
@@ -2537,7 +2538,7 @@ def _next_checkout_boundary(
         zones=zones,
         log=False,
     )
-    by_id = {reservation.id: reservation for reservation in records}
+    by_id = {reservation.id: reservation for reservation in resolved_records}
     candidates: list[datetime] = []
     known = set(known_ids)
 

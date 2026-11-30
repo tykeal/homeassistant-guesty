@@ -9126,6 +9126,38 @@ class TestCheckoutBoundaryReprojection:
 
         assert [point for point, _callback, _cancel in timers] == [expected]
 
+    async def test_resolved_listing_checkout_time_schedules_exact_instant(
+        self,
+        hass: HomeAssistant,
+        freezer: FrozenDateTimeFactory,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A cached listing default resolves the date-only checkout instant."""
+        freezer.move_to(_NOW)
+        coordinator = _published_coordinator(
+            hass,
+            [
+                _dated_v3(
+                    "res-default-checkout-time",
+                    [_dated_seg("listing-001", "2026-06-13", "2026-06-15")],
+                ),
+            ],
+            [
+                _timed_listing(
+                    "listing-001",
+                    timezone="America/New_York",
+                    check_in_time="15:00",
+                    check_out_time="11:00",
+                ),
+            ],
+        )
+
+        timers = await _refresh_with_boundary_capture(coordinator, monkeypatch)
+
+        assert [point for point, _callback, _cancel in timers] == [
+            datetime(2026, 6, 15, 15, 0, tzinfo=UTC),
+        ]
+
     async def test_unverified_checkout_schedules_both_band_edges(
         self,
         hass: HomeAssistant,
