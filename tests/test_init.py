@@ -10,7 +10,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any, NamedTuple
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from homeassistant.config_entries import ConfigEntryState
@@ -58,7 +58,10 @@ from custom_components.guesty.const import (
     RESERVATIONS_API_V3,
     SERVICE_SET_CUSTOM_FIELD,
 )
-from custom_components.guesty.coordinator import ReservationsCoordinator
+from custom_components.guesty.coordinator import (
+    ReservationsCoordinator,
+    VerifiedSnapshot,
+)
 from custom_components.guesty.identity import (
     CONTINUITY_VERIFIED,
     EVIDENCE_COMPROMISED,
@@ -345,6 +348,82 @@ class TestAsyncUnloadEntry:
 
         assert entry.state is ConfigEntryState.NOT_LOADED
         assert entry.entry_id not in hass.data.get(DOMAIN, {})
+
+    @patch(
+        "custom_components.guesty.GuestyApiClient.get_reservations",
+        new_callable=AsyncMock,
+        return_value=make_fetch_result([]),
+    )
+    @patch(
+        "custom_components.guesty.GuestyApiClient.get_listings",
+        new_callable=AsyncMock,
+        return_value=[],
+    )
+    @patch(
+        "custom_components.guesty.GuestyApiClient.test_connection",
+        new_callable=AsyncMock,
+        return_value=True,
+    )
+    async def test_unload_cancels_queued_checkout_boundary(
+        self,
+        mock_test: AsyncMock,
+        mock_listings: AsyncMock,
+        mock_reservations: AsyncMock,
+        hass: HomeAssistant,
+        sample_listing: GuestyListing,
+    ) -> None:
+        """A queued boundary callback cannot publish after real entry unload."""
+        entry = _make_entry()
+        entry.add_to_hass(hass)
+        timers: list[tuple[Any, datetime, Any]] = []
+
+        def capture_timer(
+            _hass: HomeAssistant,
+            callback: Any,
+            point_in_time: datetime,
+        ) -> Any:
+            """Record the real coordinator's scheduled timer."""
+            cancel = MagicMock()
+            timers.append((callback, point_in_time, cancel))
+            return cancel
+
+        with patch(
+            "custom_components.guesty.coordinator.async_track_point_in_utc_time",
+            side_effect=capture_timer,
+        ):
+            await hass.config_entries.async_setup(entry.entry_id)
+            await hass.async_block_till_done()
+            assert entry.state is ConfigEntryState.LOADED
+            data = hass.data[DOMAIN][entry.entry_id]
+            coordinator = data["reservations_coordinator"]
+            coordinator.listings_coordinator.data = {
+                sample_listing.id: sample_listing,
+            }
+            now = datetime.now(UTC)
+            reservation = GuestyReservation(
+                id="res-unload-boundary",
+                listing_id=sample_listing.id,
+                status="confirmed",
+                check_in=now - timedelta(days=1),
+                check_out=now + timedelta(minutes=1),
+            )
+            coordinator._verified_snapshot = VerifiedSnapshot(
+                reservations=(reservation,),
+                stale_ids=frozenset(),
+                accepted_at=now,
+            )
+            coordinator._schedule_checkout_boundary()
+            assert len(timers) == 1
+            published_before_unload = coordinator.data
+
+            await hass.config_entries.async_unload(entry.entry_id)
+            await hass.async_block_till_done()
+
+            assert entry.state is ConfigEntryState.NOT_LOADED
+            assert entry.entry_id not in hass.data.get(DOMAIN, {})
+            timers[0][2].assert_called_once()
+            timers[0][0](timers[0][1])
+            assert coordinator.data == published_before_unload
 
 
 class TestHATokenStorage:

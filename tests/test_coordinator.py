@@ -96,6 +96,7 @@ from custom_components.guesty.identity import (
     ReservationIdentityGuard,
     conflict_evidence_storage_key,
 )
+from custom_components.guesty.sensor import _build_upcoming
 from tests.conftest import (
     FakeTokenStorage,
     make_fetch_result,
@@ -8994,3 +8995,594 @@ class TestCheckoutCutoffSegments:
         unverified = _published(data, "listing-002", "res-unverified")
         assert unverified.status == "unknown"
         assert unverified.checkout_indeterminate is True
+
+
+def _capture_boundary_timers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> list[tuple[datetime, Any, MagicMock]]:
+    """Capture scheduled boundary callbacks without starting real timers.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+
+    Returns:
+        Scheduled UTC instants, callbacks and cancellation handles.
+    """
+    timers: list[tuple[datetime, Any, MagicMock]] = []
+
+    def track_boundary(
+        _hass: HomeAssistant,
+        callback: Any,
+        point_in_time: datetime,
+    ) -> MagicMock:
+        """Capture a scheduled callback without starting a real timer."""
+        cancel = MagicMock()
+        timers.append((point_in_time, callback, cancel))
+        return cancel
+
+    monkeypatch.setattr(
+        coordinator_module,
+        "async_track_point_in_utc_time",
+        track_boundary,
+        raising=False,
+    )
+    return timers
+
+
+async def _refresh_with_boundary_capture(
+    coordinator: ReservationsCoordinator,
+    monkeypatch: pytest.MonkeyPatch,
+) -> list[tuple[datetime, Any, MagicMock]]:
+    """Refresh a coordinator while capturing its scheduled boundary callbacks.
+
+    Args:
+        coordinator: The coordinator to refresh.
+        monkeypatch: Pytest monkeypatch fixture.
+
+    Returns:
+        Scheduled UTC instants, callbacks and cancellation handles.
+    """
+    timers = _capture_boundary_timers(monkeypatch)
+    await coordinator.identity.async_load()
+    await coordinator.async_refresh()
+    return timers
+
+
+class TestCheckoutBoundaryReprojection:
+    """Schedule local checkout state transitions from verified snapshots."""
+
+    async def test_exact_checkout_schedules_api_free_reprojection(
+        self,
+        hass: HomeAssistant,
+        freezer: FrozenDateTimeFactory,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """An exact instant is reprojected without making another API request."""
+        freezer.move_to(_NOW)
+        checkout = _NOW + timedelta(minutes=1)
+        coordinator = _published_coordinator(
+            hass,
+            [_stay("res-boundary", -1, 1 / 1440)],
+            [_timed_listing("listing-001")],
+        )
+
+        timers = await _refresh_with_boundary_capture(coordinator, monkeypatch)
+
+        assert [point for point, _callback, _cancel in timers] == [checkout]
+        api_client = cast(AsyncMock, coordinator.api_client)
+        assert api_client.get_reservations.await_count == 1
+
+        freezer.move_to(checkout)
+        timers[0][1](checkout)
+
+        assert api_client.get_reservations.await_count == 1
+        projection = _published(coordinator.data, "listing-001", "res-boundary")
+        assert projection.status == "checked_out"
+        assert _build_upcoming(coordinator.data["listing-001"]) == []
+
+    @pytest.mark.parametrize(
+        ("now", "timezone", "expected"),
+        [
+            (
+                _NOW,
+                "America/New_York",
+                datetime(2026, 6, 16, 4, 0, tzinfo=UTC),
+            ),
+            (
+                datetime(2026, 6, 15, 2, 0, tzinfo=UTC),
+                "",
+                datetime(2026, 6, 15, 10, 0, tzinfo=UTC),
+            ),
+            (
+                _NOW,
+                "",
+                datetime(2026, 6, 16, 12, 0, tzinfo=UTC),
+            ),
+        ],
+    )
+    async def test_date_only_checkout_schedules_policy_boundary(
+        self,
+        hass: HomeAssistant,
+        freezer: FrozenDateTimeFactory,
+        monkeypatch: pytest.MonkeyPatch,
+        now: datetime,
+        timezone: str,
+        expected: datetime,
+    ) -> None:
+        """Date-only boundaries preserve verified and unverified policies."""
+        freezer.move_to(now)
+        coordinator = _published_coordinator(
+            hass,
+            [
+                _dated_v3(
+                    "res-date-boundary",
+                    [_dated_seg("listing-001", "2026-06-15", "2026-06-15")],
+                ),
+            ],
+            [_dated_listing("listing-001", timezone)],
+        )
+
+        timers = await _refresh_with_boundary_capture(coordinator, monkeypatch)
+
+        assert [point for point, _callback, _cancel in timers] == [expected]
+
+    async def test_unverified_checkout_schedules_both_band_edges(
+        self,
+        hass: HomeAssistant,
+        freezer: FrozenDateTimeFactory,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The indeterminate band ends at noon UTC the following day."""
+        freezer.move_to(datetime(2026, 6, 15, 11, 0, tzinfo=UTC))
+        coordinator = _published_coordinator(
+            hass,
+            [
+                _dated_v3(
+                    "res-band-edges",
+                    [_dated_seg("listing-001", "2026-06-15", "2026-06-15")],
+                ),
+            ],
+            [_dated_listing("listing-001", "")],
+        )
+
+        timers = await _refresh_with_boundary_capture(coordinator, monkeypatch)
+
+        assert [point for point, _callback, _cancel in timers] == [
+            datetime(2026, 6, 16, 12, 0, tzinfo=UTC),
+        ]
+
+    async def test_unverified_first_edge_recomputes_second_edge(
+        self,
+        hass: HomeAssistant,
+        freezer: FrozenDateTimeFactory,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The 10:00 UTC transition schedules the later 12:00 UTC edge."""
+        freezer.move_to(datetime(2026, 6, 15, 2, 0, tzinfo=UTC))
+        coordinator = _published_coordinator(
+            hass,
+            [
+                _dated_v3(
+                    "res-band-transition",
+                    [_dated_seg("listing-001", "2026-06-15", "2026-06-15")],
+                ),
+            ],
+            [_dated_listing("listing-001", "")],
+        )
+
+        timers = await _refresh_with_boundary_capture(coordinator, monkeypatch)
+
+        assert timers[0][0] == datetime(2026, 6, 15, 10, 0, tzinfo=UTC)
+        freezer.move_to(timers[0][0])
+        timers[0][1](timers[0][0])
+
+        assert len(timers) == 2
+        assert timers[1][0] == datetime(2026, 6, 16, 12, 0, tzinfo=UTC)
+        projection = _published(coordinator.data, "listing-001", "res-band-transition")
+        assert projection.status == "unknown"
+        assert projection.checkout_indeterminate
+
+    async def test_simultaneous_checkouts_share_one_timer(
+        self,
+        hass: HomeAssistant,
+        freezer: FrozenDateTimeFactory,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Multiple records at one instant are projected by a single callback."""
+        freezer.move_to(_NOW)
+        checkout = _NOW + timedelta(minutes=1)
+        coordinator = _published_coordinator(
+            hass,
+            [
+                _stay("res-simultaneous-a", -1, 1 / 1440),
+                _stay("res-simultaneous-b", -1, 1 / 1440),
+            ],
+            [_timed_listing("listing-001")],
+        )
+
+        timers = await _refresh_with_boundary_capture(coordinator, monkeypatch)
+
+        assert len(timers) == 1
+        assert timers[0][0] == checkout
+        freezer.move_to(checkout)
+        timers[0][1](checkout)
+
+        assert {
+            reservation.id: reservation.status
+            for reservation in coordinator.data["listing-001"]
+        } == {
+            "res-simultaneous-a": "checked_out",
+            "res-simultaneous-b": "checked_out",
+        }
+
+    async def test_earliest_candidate_runs_before_later_checkout(
+        self,
+        hass: HomeAssistant,
+        freezer: FrozenDateTimeFactory,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """One timer selects the earliest instant and then schedules the next."""
+        freezer.move_to(_NOW)
+        first_checkout = _NOW + timedelta(minutes=1)
+        second_checkout = _NOW + timedelta(minutes=2)
+        coordinator = _published_coordinator(
+            hass,
+            [
+                _stay("res-later", -1, 2 / 1440),
+                _stay("res-earlier", -1, 1 / 1440),
+            ],
+            [_timed_listing("listing-001")],
+        )
+
+        timers = await _refresh_with_boundary_capture(coordinator, monkeypatch)
+
+        assert timers[0][0] == first_checkout
+        freezer.move_to(first_checkout)
+        timers[0][1](first_checkout)
+        assert timers[1][0] == second_checkout
+
+        freezer.move_to(second_checkout)
+        timers[1][1](second_checkout)
+        statuses = {
+            reservation.id: reservation.status
+            for reservation in coordinator.data["listing-001"]
+        }
+        assert statuses == {
+            "res-earlier": "checked_out",
+            "res-later": "checked_out",
+        }
+
+    async def test_dst_midnight_boundary_uses_first_instant_of_new_date(
+        self,
+        hass: HomeAssistant,
+        freezer: FrozenDateTimeFactory,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A nonexistent wall-clock midnight resolves to the date transition."""
+        freezer.move_to(datetime(2018, 11, 3, 12, 0, tzinfo=UTC))
+        coordinator = _published_coordinator(
+            hass,
+            [
+                _dated_v3(
+                    "res-dst-boundary",
+                    [_dated_seg("listing-001", "2018-11-02", "2018-11-03")],
+                ),
+            ],
+            [_dated_listing("listing-001", "America/Sao_Paulo")],
+        )
+
+        timers = await _refresh_with_boundary_capture(coordinator, monkeypatch)
+
+        assert [point for point, _callback, _cancel in timers] == [
+            datetime(2018, 11, 4, 3, 0, tzinfo=UTC),
+        ]
+
+    async def test_ambiguous_midnight_uses_first_occurrence(
+        self,
+        hass: HomeAssistant,
+        freezer: FrozenDateTimeFactory,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A repeated local midnight schedules its first occurrence."""
+        freezer.move_to(datetime(2000, 10, 28, 12, 0, tzinfo=UTC))
+        coordinator = _published_coordinator(
+            hass,
+            [
+                _dated_v3(
+                    "res-fold-boundary",
+                    [_dated_seg("listing-001", "2000-10-27", "2000-10-28")],
+                ),
+            ],
+            [_dated_listing("listing-001", "America/Goose_Bay")],
+        )
+
+        timers = await _refresh_with_boundary_capture(coordinator, monkeypatch)
+
+        assert [point for point, _callback, _cancel in timers] == [
+            datetime(2000, 10, 29, 3, 0, tzinfo=UTC),
+        ]
+
+    async def test_skipped_local_date_boundary_uses_first_existing_instant(
+        self,
+        hass: HomeAssistant,
+        freezer: FrozenDateTimeFactory,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A skipped calendar date still advances at the correct UTC instant."""
+        freezer.move_to(datetime(2011, 12, 29, 12, 0, tzinfo=UTC))
+        coordinator = _published_coordinator(
+            hass,
+            [
+                _dated_v3(
+                    "res-skipped-date",
+                    [_dated_seg("listing-001", "2011-12-28", "2011-12-29")],
+                ),
+            ],
+            [_dated_listing("listing-001", "Pacific/Apia")],
+        )
+
+        timers = await _refresh_with_boundary_capture(coordinator, monkeypatch)
+
+        assert [point for point, _callback, _cancel in timers] == [
+            datetime(2011, 12, 30, 10, 0, tzinfo=UTC),
+        ]
+
+    async def test_parent_attributed_child_uses_child_timezone(
+        self,
+        hass: HomeAssistant,
+        freezer: FrozenDateTimeFactory,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Parent attribution does not replace the source segment's zone."""
+        freezer.move_to(_NOW)
+        child_segment = replace(
+            _dated_seg("unit-child", "2026-06-13", "2026-06-15"),
+            parent_listing_id="listing-001",
+        )
+        coordinator = _published_coordinator(
+            hass,
+            [_dated_v3("res-child-zone", [child_segment])],
+            [
+                _dated_listing("listing-001", "UTC"),
+                _dated_listing("unit-child", "America/Los_Angeles"),
+            ],
+        )
+        coordinator.listings_coordinator.data = {
+            "listing-001": _dated_listing("listing-001", "UTC"),
+        }
+
+        timers = await _refresh_with_boundary_capture(coordinator, monkeypatch)
+
+        assert [point for point, _callback, _cancel in timers] == [
+            datetime(2026, 6, 16, 7, 0, tzinfo=UTC),
+        ]
+
+    @pytest.mark.parametrize(
+        ("check_out", "check_out_local", "zone"),
+        [
+            (None, None, None),
+            (None, "not-a-date", None),
+            (datetime(2026, 6, 15, 11, 59, tzinfo=UTC), None, None),
+        ],
+    )
+    def test_missing_invalid_or_past_checkout_has_no_candidate(
+        self,
+        check_out: datetime | None,
+        check_out_local: str | None,
+        zone: ZoneInfo | None,
+    ) -> None:
+        """Unknown or elapsed checkout data cannot create a timer."""
+        assert (
+            coordinator_module._checkout_boundary(
+                check_out,
+                check_out_local,
+                zone,
+                _NOW,
+            )
+            is None
+        )
+
+    def test_offset_checkout_normalizes_to_utc(
+        self,
+    ) -> None:
+        """An offset-aware checkout preserves its exact instant."""
+        checkout = datetime(
+            2026,
+            6,
+            15,
+            14,
+            0,
+            tzinfo=ZoneInfo("Europe/Paris"),
+        )
+
+        assert (
+            coordinator_module._checkout_boundary(
+                checkout,
+                None,
+                None,
+                datetime(2026, 6, 15, 11, 59, tzinfo=UTC),
+            )
+            == _NOW
+        )
+        assert coordinator_module._checkout_boundary(checkout, None, None, _NOW) is None
+
+    async def test_past_and_non_temporal_records_schedule_no_timer(
+        self,
+        hass: HomeAssistant,
+        freezer: FrozenDateTimeFactory,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Past checkouts and non-temporal lifecycle states need no timer."""
+        freezer.move_to(_NOW)
+        reservations = [
+            _stay("res-past", -2, -1 / 1440),
+            replace(
+                _stay("res-cancelled", -1, 1 / 1440),
+                status="cancelled",
+            ),
+        ]
+        coordinator = _published_coordinator(
+            hass,
+            reservations,
+            [_timed_listing("listing-001")],
+        )
+        api_client = cast(AsyncMock, coordinator.api_client)
+        api_client.get_reservations.return_value = make_fetch_result(
+            reservations,
+            returned_ids=("res-cancelled", "res-past"),
+        )
+
+        timers = await _refresh_with_boundary_capture(coordinator, monkeypatch)
+
+        assert timers == []
+
+    @pytest.mark.parametrize("with_existing_timer", [False, True])
+    async def test_slow_guest_resolution_reprojects_at_completion(
+        self,
+        hass: HomeAssistant,
+        freezer: FrozenDateTimeFactory,
+        monkeypatch: pytest.MonkeyPatch,
+        with_existing_timer: bool,
+    ) -> None:
+        """A slow lookup cannot overwrite a checkout that crossed meanwhile."""
+        freezer.move_to(_NOW)
+        checkout = _NOW + timedelta(minutes=1)
+        coordinator = _published_coordinator(
+            hass,
+            [_stay("res-slow-refresh", -1, 1 / 1440)],
+            [_timed_listing("listing-001")],
+        )
+        timers = _capture_boundary_timers(monkeypatch)
+        await coordinator.identity.async_load()
+        if with_existing_timer:
+            await coordinator.async_refresh()
+
+        original_resolve_guests = coordinator._resolve_guests
+
+        async def delayed_resolution(guest_ids: list[str]) -> GuestLookupResult:
+            """Cross checkout and deliver any previously queued boundary."""
+            freezer.move_to(checkout)
+            if with_existing_timer:
+                timers[0][1](checkout)
+            return await original_resolve_guests(guest_ids)
+
+        monkeypatch.setattr(coordinator, "_resolve_guests", delayed_resolution)
+        await coordinator.async_refresh()
+
+        projection = _published(
+            coordinator.data,
+            "listing-001",
+            "res-slow-refresh",
+        )
+        assert projection.status == "checked_out"
+
+    async def test_stale_snapshot_reprojects_at_boundary(
+        self,
+        hass: HomeAssistant,
+        freezer: FrozenDateTimeFactory,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A failed refresh keeps stale data and reprojects it without a fetch."""
+        freezer.move_to(_NOW)
+        checkout = _NOW + timedelta(minutes=1)
+        coordinator = _published_coordinator(
+            hass,
+            [_stay("res-stale-boundary", -1, 1 / 1440)],
+            [_timed_listing("listing-001")],
+        )
+        timers = await _refresh_with_boundary_capture(coordinator, monkeypatch)
+        api_client = cast(AsyncMock, coordinator.api_client)
+        api_client.get_reservations.side_effect = GuestyConnectionError("offline")
+
+        await coordinator.async_refresh()
+
+        assert coordinator.snapshot_stale
+        assert coordinator.last_update_success is False
+        accepted_snapshot = coordinator._accepted_snapshot
+        assert len(timers) == 2
+        freezer.move_to(checkout)
+        timers[-1][1](checkout)
+
+        assert api_client.get_reservations.await_count == 2
+        assert coordinator.snapshot_stale
+        assert coordinator.last_update_success is False
+        assert coordinator._accepted_snapshot is accepted_snapshot
+        projection = _published(
+            coordinator.data,
+            "listing-001",
+            "res-stale-boundary",
+        )
+        assert projection.status == "checked_out"
+
+    async def test_refresh_replaces_timer_and_invalidates_old_callback(
+        self,
+        hass: HomeAssistant,
+        freezer: FrozenDateTimeFactory,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Only a callback bound to the current snapshot can publish."""
+        freezer.move_to(_NOW)
+        checkout = _NOW + timedelta(minutes=1)
+        coordinator = _published_coordinator(
+            hass,
+            [_stay("res-replaced-boundary", -1, 1 / 1440)],
+            [_timed_listing("listing-001")],
+        )
+        timers = await _refresh_with_boundary_capture(coordinator, monkeypatch)
+        await coordinator.async_refresh()
+
+        assert len(timers) == 2
+        timers[0][2].assert_called_once()
+        with patch.object(
+            coordinator,
+            "_project_verified_snapshot",
+            wraps=coordinator._project_verified_snapshot,
+        ) as project:
+            timers[0][1](checkout)
+            project.assert_not_called()
+
+    async def test_no_candidate_refresh_cancels_existing_timer(
+        self,
+        hass: HomeAssistant,
+        freezer: FrozenDateTimeFactory,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """An accepted empty snapshot removes the previous timer."""
+        freezer.move_to(_NOW)
+        coordinator = _published_coordinator(
+            hass,
+            [_stay("res-removed-boundary", -1, 1 / 1440)],
+            [_timed_listing("listing-001")],
+        )
+        timers = await _refresh_with_boundary_capture(coordinator, monkeypatch)
+        api_client = cast(AsyncMock, coordinator.api_client)
+        api_client.get_reservations.return_value = make_fetch_result([])
+
+        await coordinator.async_refresh()
+
+        assert len(timers) == 1
+        timers[0][2].assert_called_once()
+        assert coordinator.data == {}
+
+    async def test_shutdown_cancels_and_invalidates_boundary(
+        self,
+        hass: HomeAssistant,
+        freezer: FrozenDateTimeFactory,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Shutdown prevents a queued timer from publishing."""
+        freezer.move_to(_NOW)
+        checkout = _NOW + timedelta(minutes=1)
+        coordinator = _published_coordinator(
+            hass,
+            [_stay("res-shutdown-boundary", -1, 1 / 1440)],
+            [_timed_listing("listing-001")],
+        )
+        timers = await _refresh_with_boundary_capture(coordinator, monkeypatch)
+        before = coordinator.data
+
+        await coordinator.async_shutdown()
+
+        timers[0][2].assert_called_once()
+        timers[0][1](checkout)
+        assert coordinator.data == before
