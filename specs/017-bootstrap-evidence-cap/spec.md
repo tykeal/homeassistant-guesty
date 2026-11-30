@@ -36,11 +36,21 @@ running. A bounded, partial sweep must not be presented as complete.
   incomplete-bootstrap verdict instead.
 - Before making the one-time legacy request, the guard MUST durably store
   a pending-sweep marker. If this checked save fails, the request is not
-  made. A pending marker survives restart, refuses writes, and is never
+  made and no pending verdict is adopted. The existing unstored refusal
+  remains until a baseline is stored; because no request occurred, a
+  later setup may safely retry preflight.
+- A pending marker survives restart, refuses writes, and is never
   retried automatically. A successful checked final-baseline save clears
   it only after the completed sweep outcome and all associated evidence
-  are durable. A pending marker left by interruption or a failed
-  checked result save requires the existing entry-reset repair.
+  are durable. If the completed outcome is known in memory but the final
+  baseline save fails, the existing unstored refusal remains until a
+  later checked save stores that outcome without repeating the request.
+  A pending marker loaded after interruption, when its outcome is
+  unknown, requires the existing entry-reset repair.
+- If conflict-only evidence persistence fails, the guard MUST keep the
+  pending marker and MUST NOT adopt bootstrap pairs or hints. It MUST NOT
+  repeat the request; an unresolved marker after restart uses the
+  existing entry-reset repair.
 - Persistence order is: checked pending-baseline save; one legacy
   request; checked conflict-only evidence save when applicable; then a
   checked final-baseline save with the completed outcome and pending
@@ -52,8 +62,8 @@ running. A bounded, partial sweep must not be presented as complete.
   or 014 by-ID fallback. Read-only refresh and entity publication remain
   unchanged.
 - The existing remove-and-re-add repair path is the only recovery for
-  an incomplete verdict or a pending marker left by interruption or a
-  failed checked result save. The new config entry follows feature 008's
+  an incomplete verdict or a pending marker loaded after restart when
+  the outcome is unknown. The new config entry follows feature 008's
   existing fresh-install path, which does not run a legacy sweep because
   it has no prior entry identity to reconcile. The reset is explicit and
   discards the old identity evidence; writes under the new entry still
@@ -120,14 +130,23 @@ writes without retaining any partial sweep evidence.
    without a legacy sweep, and writes still require every ordinary
    guard to pass.
 6. **Given** persistence fails before the sweep, **When** setup runs,
-   **Then** the legacy request is not made.
+   **Then** the legacy request is not made and no pending verdict is
+   adopted; a later setup may safely retry preflight because no request
+   occurred.
 7. **Given** a process stops after the sweep starts but before its
    complete outcome is stored, **When** the entry reloads, **Then** the
    pending marker refuses writes and the sweep is not automatically
    retried, even if a later upstream search would return fewer pairs.
-8. **Given** either checked result save fails, **When** the entry
-   reloads, **Then** the pending marker refuses writes and the sweep is
-   not automatically retried.
+8. **Given** conflict-only evidence persistence fails, **When** setup
+   continues, **Then** the guard retains pending, adopts no bootstrap
+   pairs or hints, refuses writes, and does not repeat the sweep.
+9. **Given** evidence storage succeeds but the final baseline save fails,
+   **When** the running process persists the known outcome on a later
+   checked save, **Then** writes remain refused until that save and the
+   sweep is not repeated.
+10. **Given** a process restarts before that later checked save,
+    **When** it loads the durable pending marker, **Then** writes remain
+    refused and the sweep is not automatically retried.
 
 ### Edge Cases
 
@@ -156,24 +175,30 @@ writes without retaining any partial sweep evidence.
   candidate hints from that sweep.
 - **FR-004**: Before making the legacy request, the guard MUST persist a
   pending-sweep marker using checked storage. It MUST NOT issue the
-  request when that save fails.
+  request when that save fails and MUST NOT adopt a pending verdict;
+  since no request occurred, a later setup may safely retry preflight.
 - **FR-005**: A pending marker MUST survive reload, refuse every
   reservation write, and prevent an automatic retry. It MUST be cleared
   only after the completed sweep outcome and all associated evidence
-  have been durably stored.
+  have been durably stored. A known completed outcome after a failed
+  final-baseline save may be stored by a later checked save while the
+  existing unstored refusal blocks writes.
 - **FR-006**: A persisted incomplete verdict MUST survive reload and
   normal refreshes, and MUST refuse every reservation write before any
   012 refresh recovery or 014 by-ID fallback is attempted.
 - **FR-007**: The incomplete verdict MUST NOT alter read-only refresh,
   entity publication, availability, stale-data handling, or existing
   identity/continuity/conflict checks.
-- **FR-008**: A pending marker MUST clear after a successful checked
-  final-baseline save, and MUST remain write-blocking after interruption
-  or a failed checked result save. Only removing and re-adding the entry
-  can clear an incomplete verdict or an abandoned pending marker. The
-  new entry MUST follow the existing fresh-install lifecycle without an
-  added legacy request; subsequent writes MUST still pass all
-  current-identity and evidence guards.
+- **FR-008**: A pending marker MUST remain write-blocking after
+  interruption or a failed conflict-only evidence save. If loaded after
+  restart with an unknown outcome, it MUST NOT be retried and requires
+  entry-reset repair. A failed preflight that issued no request MUST NOT
+  adopt pending, and a known completed outcome may be stored by a later
+  checked save under the existing unstored refusal. Only removing and
+  re-adding the entry can clear an incomplete verdict or an abandoned
+  pending marker. The new entry MUST follow the existing fresh-install
+  lifecycle without an added legacy request; subsequent writes MUST
+  still pass all current-identity and evidence guards.
 - **FR-009**: A failed storage write MUST NOT authorize writes based on
   an incomplete verdict that did not reach durable storage.
 - **FR-010**: Existing baselines lacking the verdict field MUST load
@@ -184,6 +209,8 @@ writes without retaining any partial sweep evidence.
 - **FR-012**: The completed sweep outcome MUST be stored atomically with
   its pending-marker transition so an interrupted or failed write cannot
   silently turn an over-cap result into a retryable complete state.
+- **FR-013**: If the conflict-only evidence save fails, the guard MUST
+  not adopt the bootstrap map or hints or clear pending.
 
 ### Key Entities
 
