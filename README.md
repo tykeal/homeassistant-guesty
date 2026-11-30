@@ -150,6 +150,18 @@ can be verified is published or used:
   timezone is `unknown` rather than claimed occupied, and stays
   upcoming until that local day ends.
 
+The integration re-projects accepted reservation data at the next
+known checkout boundary without an additional Guesty request: an
+exact checkout instant, the first instant the verified listing-local
+date advances beyond a date-only checkout, or 10:00 UTC on checkout
+date C and 12:00 UTC on C+1 when the listing timezone is unverified.
+A timer event, an accepted refresh and a stale re-projection all use
+the same publication rules. The timer is replaced after refreshes and
+boundary events, and is cancelled when the entry shuts down. A slow
+refresh projects again at completion so its earlier result cannot
+replace a newer checkout state. Boundary events make no API request
+and do not make stale data fresh or grant write permission.
+
 **Stale display after a failed refresh**: if a refresh fails, the
 reservation sensors stay available and show the last verified data,
 re-evaluated at the current time, with the attribute `stale: true` and

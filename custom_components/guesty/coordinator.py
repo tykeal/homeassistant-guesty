@@ -17,14 +17,17 @@ from collections.abc import (
 )
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP
+from homeassistant.core import callback
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryError
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.debounce import Debouncer
+from homeassistant.helpers.event import async_track_point_in_utc_time
 from homeassistant.helpers.update_coordinator import (
     REQUEST_REFRESH_DEFAULT_COOLDOWN,
     REQUEST_REFRESH_DEFAULT_IMMEDIATE,
@@ -651,6 +654,8 @@ class ReservationsCoordinator(
         ] = deque(maxlen=256)
         self._accepted_snapshot: AcceptedRefreshSnapshot | None = None
         self._verified_snapshot: VerifiedSnapshot | None = None
+        self._checkout_boundary_cancel: Callable[[], None] | None = None
+        self._checkout_boundary_generation = 0
         self.snapshot_stale = False
         self.stale_reservation_ids: frozenset[str] = frozenset()
         self._exclusions = ExclusionTracker()
@@ -671,6 +676,10 @@ class ReservationsCoordinator(
         )
         self._remove_evidence_listener = self.identity.conflict_evidence.add_listener(
             self._reconcile_evidence_issues,
+        )
+        self._remove_stop_listener = hass.bus.async_listen_once(
+            EVENT_HOMEASSISTANT_STOP,
+            lambda _event: self._cancel_checkout_boundary(),
         )
 
     @property
@@ -753,6 +762,8 @@ class ReservationsCoordinator(
     async def async_shutdown(self) -> None:
         """Stop shared recovery fetches before this entry can be unloaded."""
         self._accepted_snapshot = None
+        self._cancel_checkout_boundary()
+        self._remove_stop_listener()
         self._remove_evidence_listener()
         await super().async_shutdown()
         current = asyncio.current_task()
@@ -830,6 +841,7 @@ class ReservationsCoordinator(
                     client,
                 )
             )
+            self._schedule_checkout_boundary()
 
     async def async_refresh_for_write_miss(self, generation: int) -> bool:
         """Join or initiate one completed refresh after the captured generation."""
@@ -1177,6 +1189,16 @@ class ReservationsCoordinator(
             fetch_result,
         )
         self._publish_refresh_diagnostics(fetch_result, counters, lookup)
+        publication = _publish_reservations(
+            reservations,
+            now=datetime.now(UTC),
+            past_days=past_days,
+            future_days=future_days,
+            known_ids=known_ids,
+            timing_listings=timing_listings,
+            zones=self._zone_cache,
+            log=False,
+        )
         self._store_verified_snapshot(fetch_result, lookup.guests)
         self._report_validation(fetch_result, reservations, known_ids, timing_listings)
 
@@ -1416,19 +1438,7 @@ class ReservationsCoordinator(
         if snapshot is None:
             return
         try:
-            options = self.config_entry.options
-            known = self.listings_coordinator.data
-            publication = _publish_reservations(
-                snapshot.reservations,
-                now=datetime.now(UTC),
-                past_days=options.get(CONF_PAST_DAYS, DEFAULT_PAST_DAYS),
-                future_days=options.get(CONF_FUTURE_DAYS, DEFAULT_FUTURE_DAYS),
-                known_ids=set(known) if isinstance(known, Mapping) else set(),
-                timing_listings=self._timing_listings(),
-                zones=self._zone_cache,
-                log=False,
-            )
-            data = _sorted_publication(publication.grouped, {})
+            data = self._project_verified_snapshot(snapshot, datetime.now(UTC))
         except Exception:
             _LOGGER.debug(
                 "Could not re-project the last verified reservations",
@@ -1440,6 +1450,110 @@ class ReservationsCoordinator(
         if data != self.data:
             self.data = data
         self.snapshot_stale = True
+
+    def _project_verified_snapshot(
+        self,
+        snapshot: VerifiedSnapshot,
+        now: datetime,
+    ) -> dict[str, list[GuestyReservation]]:
+        """Project one verified snapshot through the shared publication path.
+
+        Args:
+            snapshot: The exact accepted snapshot to project.
+            now: The projection instant.
+
+        Returns:
+            Sorted per-listing projections.
+        """
+        options = self.config_entry.options
+        known = self.listings_coordinator.data
+        publication = _publish_reservations(
+            snapshot.reservations,
+            now=now,
+            past_days=options.get(CONF_PAST_DAYS, DEFAULT_PAST_DAYS),
+            future_days=options.get(CONF_FUTURE_DAYS, DEFAULT_FUTURE_DAYS),
+            known_ids=set(known) if isinstance(known, Mapping) else set(),
+            timing_listings=self._timing_listings(),
+            zones=self._zone_cache,
+            log=False,
+        )
+        return _sorted_publication(publication.grouped, {})
+
+    def _cancel_checkout_boundary(self) -> None:
+        """Invalidate and cancel the coordinator's one scheduled boundary."""
+        self._checkout_boundary_generation += 1
+        cancel = self._checkout_boundary_cancel
+        self._checkout_boundary_cancel = None
+        if cancel is not None:
+            cancel()
+
+    def _schedule_checkout_boundary(self) -> None:
+        """Replace the timer for the next known projection transition."""
+        self._cancel_checkout_boundary()
+        snapshot = self._verified_snapshot
+        if snapshot is None or self._shutdown_requested or self.hass.is_stopping:
+            return
+        options = self.config_entry.options
+        known = self.listings_coordinator.data
+        known_ids = set(known) if isinstance(known, Mapping) else set()
+        now = datetime.now(UTC)
+        try:
+            boundary = _next_checkout_boundary(
+                snapshot.reservations,
+                now=now,
+                past_days=options.get(CONF_PAST_DAYS, DEFAULT_PAST_DAYS),
+                future_days=options.get(CONF_FUTURE_DAYS, DEFAULT_FUTURE_DAYS),
+                known_ids=known_ids,
+                timing_listings=self._timing_listings(),
+                zones=self._zone_cache,
+            )
+        except Exception:
+            _LOGGER.debug(
+                "Could not determine the next reservation checkout boundary",
+                exc_info=True,
+            )
+            return
+        if boundary is None:
+            return
+        generation = self._checkout_boundary_generation
+
+        @callback
+        def reproject(_fired_at: datetime) -> None:
+            """Publish the latest eligible snapshot at the boundary."""
+            if (
+                generation != self._checkout_boundary_generation
+                or self._verified_snapshot is not snapshot
+                or self._shutdown_requested
+                or self.hass.is_stopping
+            ):
+                return
+            self._checkout_boundary_cancel = None
+            self._checkout_boundary_generation += 1
+            previous_data = self.data
+            if self.snapshot_stale:
+                self._publish_stale_snapshot()
+            else:
+                try:
+                    data = self._project_verified_snapshot(
+                        snapshot,
+                        datetime.now(UTC),
+                    )
+                    if data != self.data:
+                        self.data = data
+                except Exception:
+                    _LOGGER.debug(
+                        "Could not re-project reservations at checkout boundary",
+                        exc_info=True,
+                    )
+            if self.data != previous_data:
+                self.async_update_listeners()
+            self._schedule_checkout_boundary()
+
+        self._checkout_boundary_cancel = async_track_point_in_utc_time(
+            self.hass,
+            reproject,
+            boundary,
+        )
 
     async def _resolve_v3_reservations(
         self,
@@ -2386,6 +2500,131 @@ def _checkout_outcome(
     if check_out_date >= (now_utc + _LATEST_LOCAL_OFFSET).date():
         return "pending"
     return "indeterminate"
+
+
+def _next_checkout_boundary(
+    reservations: Iterable[GuestyReservation],
+    *,
+    now: datetime,
+    past_days: int,
+    future_days: int,
+    known_ids: Collection[str],
+    timing_listings: Mapping[str, GuestyListing],
+    zones: Mapping[str, ZoneInfo | None],
+) -> datetime | None:
+    """Find the earliest visible checkout transition supported by source data.
+
+    Args:
+        reservations: The accepted records in the verified snapshot.
+        now: The current UTC instant.
+        past_days: Configured publication history window.
+        future_days: Configured publication horizon.
+        known_ids: Tracked listing identifiers.
+        timing_listings: Exact-room listing metadata.
+        zones: Prepared timezone cache.
+
+    Returns:
+        The earliest future UTC boundary, or None when none is known.
+    """
+    records = tuple(reservations)
+    resolved_records = _resolve_v3_timing(records, timing_listings, zones)
+    publication = _publish_reservations(
+        records,
+        now=now,
+        past_days=past_days,
+        future_days=future_days,
+        known_ids=known_ids,
+        timing_listings=timing_listings,
+        zones=zones,
+        log=False,
+    )
+    by_id = {reservation.id: reservation for reservation in resolved_records}
+    candidates: list[datetime] = []
+    known = set(known_ids)
+
+    def zone_of(listing_id: str) -> ZoneInfo | None:
+        """Return one segment listing's already-verified timezone."""
+        return _verified_timezone(timing_listings.get(listing_id), zones)
+
+    for listing_id, projections in publication.grouped.items():
+        for projection in projections:
+            reservation = by_id.get(projection.id)
+            if reservation is None or reservation.status not in _TEMPORAL_STATUSES:
+                continue
+            if (
+                not reservation.partial
+                and len(reservation.stay) <= 1
+                and (reservation.raw_stay_count or 0) <= 1
+            ):
+                segment = reservation.stay[0] if reservation.stay else None
+                zone = zone_of(segment.listing_id if segment else listing_id)
+                check_out = reservation.check_out
+                check_out_local = reservation.check_out_local
+            else:
+                attributed, _unknown = _attribute_segments(reservation, known)
+                segments = attributed.get(listing_id)
+                if not segments:
+                    continue
+                segment = _select_segment(segments, now, zone_of)
+                zone = zone_of(segment.listing_id)
+                check_out = segment.check_out
+                check_out_local = segment.check_out_local
+
+            boundary = _checkout_boundary(
+                check_out,
+                check_out_local if reservation.is_v3 else None,
+                zone if reservation.is_v3 else None,
+                now,
+            )
+            if boundary is not None:
+                candidates.append(boundary)
+    return min(candidates) if candidates else None
+
+
+def _checkout_boundary(
+    check_out: datetime | None,
+    check_out_local: str | None,
+    zone: ZoneInfo | None,
+    now: datetime,
+) -> datetime | None:
+    """Return the next exact or date-policy transition for one checkout.
+
+    Args:
+        check_out: Exact checkout instant, if known.
+        check_out_local: Listing-local date, if known.
+        zone: Verified listing timezone, or None.
+        now: The current UTC instant.
+
+    Returns:
+        The next UTC transition, or None when no future transition is known.
+    """
+    if check_out is not None:
+        boundary = check_out.astimezone(UTC)
+        return boundary if boundary > now else None
+
+    checkout_date = _parse_local_date(check_out_local)
+    if checkout_date is None:
+        return None
+    try:
+        if zone is not None:
+            local_midnight = datetime.combine(
+                checkout_date + timedelta(days=1),
+                time.min,
+                tzinfo=zone,
+            )
+            boundary = local_midnight.astimezone(UTC)
+            return boundary if boundary > now else None
+        boundaries = (
+            datetime.combine(checkout_date, time(10), tzinfo=UTC),
+            datetime.combine(
+                checkout_date + timedelta(days=1),
+                time(12),
+                tzinfo=UTC,
+            ),
+        )
+    except OverflowError:
+        return None
+    return next((boundary for boundary in boundaries if boundary > now), None)
 
 
 def _parse_local_date(value: str | None) -> date | None:

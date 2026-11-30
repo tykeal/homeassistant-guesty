@@ -31,7 +31,7 @@ Do not cut, tag, or suggest a release or pre-release.
 
 **Purpose**: Verify the base before the code-level TDD cycle.
 
-- [ ] T001 Record the baseline on the current main SHA by running
+- [x] T001 Record the baseline on the current main SHA by running
   `uv run pytest tests/ -x -q`,
   `uv run ruff check custom_components/ tests/ scripts/`, and
   `uv run --group releasenotes mypy custom_components/ tests/ scripts/`.
@@ -51,7 +51,7 @@ boundary without calling refresh and verify coordinator and sensor output.
 
 ### Tests for User Story 1
 
-- [ ] T002 Add failing tests in `tests/test_coordinator.py` for the
+- [x] T002 Add failing tests in `tests/test_coordinator.py` for the
   next-boundary calculation:
   - An exact offset-aware checkout schedules at the instant and equality
     becomes past.
@@ -65,7 +65,7 @@ boundary without calling refresh and verify coordinator and sensor output.
   - Legacy/fallback records with no segments use the reservation-level fast
     path; a single V3 segment uses its own listing timezone; child segments
     attributed to a parent retain the child's verified timezone.
-- [ ] T003 Add failing timer-publication tests in
+- [x] T003 Add failing timer-publication tests in
   `tests/test_coordinator.py`:
   - The exact checkout callback re-projects to `checked_out` and sensor
     `upcoming_reservations` excludes the stay without increasing Guesty API
@@ -75,13 +75,13 @@ boundary without calling refresh and verify coordinator and sensor output.
 
 ### Implementation for User Story 1
 
-- [ ] T004 Implement the pure next-boundary calculation in
+- [x] T004 Implement the pure next-boundary calculation in
   `custom_components/guesty/coordinator.py`. Reuse existing temporal-status,
   `_within_window`, `_attribute_segments`, `_project` fast-path,
   `_select_segment`, `_checkout_outcome`, and `_verified_timezone` rules.
   Resolve zones only from `_zone_cache`; do not issue API requests or load new
   timezone data.
-- [ ] T005 Add one replaceable Home Assistant UTC point-in-time timer to
+- [x] T005 Add one replaceable Home Assistant UTC point-in-time timer to
   `ReservationsCoordinator` in `custom_components/guesty/coordinator.py`.
   Handle simultaneous boundaries with one callback, publish through
   `_publish_reservations`, notify listeners once, and recompute the next
@@ -107,7 +107,7 @@ final coordinator snapshot and freshness state.
 
 ### Tests for User Story 2
 
-- [ ] T006 Add failing race tests in `tests/test_coordinator.py`:
+- [x] T006 Add failing race tests in `tests/test_coordinator.py`:
   - Pause guest resolution across an exact checkout and verify an accepted
     refresh returns the current-time projection rather than its earlier
     pending projection, both with and without a timer already scheduled.
@@ -121,16 +121,16 @@ final coordinator snapshot and freshness state.
 
 ### Implementation for User Story 2
 
-- [ ] T007 After guest resolution and identity persistence in
+- [x] T007 After guest resolution and identity persistence in
   `_async_accept_fetch`, run the shared `_publish_reservations` function at
   the current UTC instant and return that result. Keep the earlier publication
   only for discovering guest IDs. Add no API request.
-- [ ] T008 Bind each timer callback to both a monotonically increasing schedule
+- [x] T008 Bind each timer callback to both a monotonically increasing schedule
   generation and the exact `VerifiedSnapshot` instance. Recompute/cancel the
   timer from `_async_refresh` after every completed success or failure.
   Reject callbacks for replaced schedules, changed snapshots, shutdown or
   stopping coordinators.
-- [ ] T009 Factor stale and timer projection through one helper that invokes
+- [x] T009 Factor stale and timer projection through one helper that invokes
   `_publish_reservations`. Preserve `_publish_stale_snapshot` behavior,
   stale/unavailable state, and listener notifications. Cancel and invalidate
   the boundary timer in `async_shutdown`.
@@ -155,7 +155,7 @@ boundary, unload the entry, and fire callbacks that were already queued.
 
 ### Tests for User Story 3
 
-- [ ] T010 Add failing timer lifecycle tests in `tests/test_coordinator.py`
+- [x] T010 Add failing timer lifecycle tests in `tests/test_coordinator.py`
   for repeated refresh replacement, no-candidate cancellation, queued
   cancelled callbacks, and direct `async_shutdown`. Add an integration test
   in `tests/test_init.py` that schedules a boundary on the real reservations
@@ -164,7 +164,7 @@ boundary, unload the entry, and fire callbacks that were already queued.
 
 ### Implementation for User Story 3
 
-- [ ] T011 Complete timer lifecycle handling in
+- [x] T011 Complete timer lifecycle handling in
   `custom_components/guesty/coordinator.py`. Ensure all scheduling paths keep
   at most one unsubscribe handle, shutdown invalidates callbacks, disabled
   entries receive no timer after unload, and a failed re-projection leaves
@@ -181,21 +181,21 @@ shutdown/unload.
 
 ## Phase 5: Documentation and delivery
 
-- [ ] T012 Update the reservation temporal behavior in `README.md` and the
+- [x] T012 Update the reservation temporal behavior in `README.md` and the
   Recent Changes section of `.github/copilot-instructions.md`. Explain exact
   checkout, verified local-date and unverified band-edge publication; state
   that refreshes, stale re-projections and timer events use the accepted
   snapshot/shared publication path and that timer events make no API request.
-- [ ] T013 Add a Reno `fixes` note for #343 in
+- [x] T013 Add a Reno `fixes` note for #343 in
   `releasenotes/notes/checkout-boundary-reprojection-343-<hex>.yaml` with an
   SPDX header. Commit this release note separately from code and documentation.
-- [ ] T014 Phase and final gates: run
+- [x] T014 Phase and final gates: run
   `uv run pytest tests/test_coordinator.py tests/test_reservation_sensor.py`,
   `uv run pytest tests/ -x -q`,
   `uv run ruff check custom_components/ tests/ scripts/`,
   `uv run --group releasenotes mypy custom_components/ tests/ scripts/`, and
   `uv run pre-commit run --all-files`.
-- [ ] T015 Flip completed task checkboxes in this file in a separate final
+- [x] T015 Flip completed task checkboxes in this file in a separate final
   commit containing no other file changes. After editing, run
   `uv run pre-commit run --all-files`; then commit and push this checkbox-only
   change as part of the implementation PR before its final CI and review pass.
