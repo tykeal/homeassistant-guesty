@@ -203,7 +203,7 @@ jobs:
 
       - name: 'Audit Python project'
         # yamllint disable-line rule:line-length
-        uses: lfreleng-actions/python-audit-action@379a6a772cdf47b130bae3ab47718a22518bb83c  # v0.6.4
+        uses: lfreleng-actions/python-audit-action@ce437f3be74580ebe58ce7ea56cb97c45d2321c3  # v0.6.9
         with:
           python_version: "${{ matrix.python-version }}"
           # Transitive / upstream-pinned dep CVEs
